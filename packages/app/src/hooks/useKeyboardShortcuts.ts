@@ -116,6 +116,24 @@ export function useKeyboardShortcuts() {
         }
       }
 
+      // Backspace / Delete in active sketch mode: remove selected segments or constraint
+      if ((e.key === "Backspace" || e.key === "Delete") && !mod) {
+        const sketch = useSketchStore.getState();
+        if (sketch.active) {
+          if (sketch.selectedSegments.length > 0) {
+            e.preventDefault();
+            sketch.removeSelectedSegments();
+            return;
+          }
+          if (sketch.selectedConstraintIndex !== null) {
+            e.preventDefault();
+            sketch.removeConstraint(sketch.selectedConstraintIndex);
+            sketch.setSelectedConstraint(null);
+            return;
+          }
+        }
+      }
+
       // Backspace / Delete: delete the tree-focused part when in tree zone.
       // (Delete in viewport is handled by the registry dispatcher.)
       if ((e.key === "Backspace" || e.key === "Delete") && focusZone === "tree" && !mod) {
@@ -275,14 +293,21 @@ export function useKeyboardShortcuts() {
         }
       }
 
-      // Sketch tool shortcuts: R/C/L pick the drawing tool while a sketch
-      // is active. These must come before the transform-mode bindings
+      // Sketch tool shortcuts: V/R/C/L pick the selection or drawing tool while
+      // a sketch is active. These must come before the transform/pick bindings
       // below so "R" doesn't get captured as "rotate" in sketch mode.
       if (useSketchStore.getState().active && !mod && !e.shiftKey && !e.altKey) {
         const key = e.key.toLowerCase();
-        if (key === "r" || key === "c" || key === "l") {
+        if (key === "v" || key === "r" || key === "c" || key === "l") {
           e.preventDefault();
-          const tool = key === "r" ? "rectangle" : key === "c" ? "circle" : "line";
+          const tool =
+            key === "v"
+              ? "select"
+              : key === "r"
+                ? "rectangle"
+                : key === "c"
+                  ? "circle"
+                  : "line";
           useSketchStore.getState().setTool(tool);
           return;
         }
@@ -402,48 +427,38 @@ export function useKeyboardShortcuts() {
       // Delete (Delete/Backspace) is now handled by the registry dispatcher
       // via the `delete` command (when=has_selection && !input_focused).
 
-      // Escape: cancel in-progress tool, exit sketch mode, cancel face selection, or deselect
+      // Escape: end active sketch tool (1st Esc) -> trigger discard prompt (2nd Esc),
+      // cancel face selection, or deselect 3D selection
       if (e.key === "Escape") {
         const now = Date.now();
         const isDoubleTap = now - lastEscapeTime < 400; // 400ms window
-        lastEscapeTime = now;
 
         const {
           active,
           faceSelectionMode,
           pendingExit,
-          points,
           requestExit,
           cancelExit,
           cancelFaceSelection,
           exitSketchMode,
           validateState,
-          setTool,
+          cancelActiveTool,
         } = useSketchStore.getState();
 
         // Run state validation to fix any inconsistent states
         validateState();
 
-        // Double-tap: force exit from any sketch state
-        if (isDoubleTap) {
-          if (active || faceSelectionMode || pendingExit) {
-            const status = exitSketchMode();
+        // Cancel face selection mode
+        if (faceSelectionMode) {
+          lastEscapeTime = now;
+          if (isDoubleTap) {
+            exitSketchMode();
             cancelFaceSelection();
-            analytics.sketchAbandoned(
-              !active
-                ? "face_selection"
-                : status === "has_segments"
-                  ? "discarded"
-                  : "empty",
-            );
+            analytics.sketchAbandoned("face_selection");
             useNotificationStore.getState().addToast("Sketch cancelled", "info");
             useUiStore.getState().setFocusZone("viewport");
             return;
           }
-        }
-
-        // Cancel face selection mode
-        if (faceSelectionMode) {
           cancelFaceSelection();
           analytics.sketchAbandoned("face_selection");
           useNotificationStore.getState().addToast("Face selection cancelled", "info");
@@ -452,19 +467,34 @@ export function useKeyboardShortcuts() {
         }
 
         if (active) {
-          // If mid-draw (have in-progress points), cancel the current tool operation
-          if (points.length > 0) {
-            // setTool resets points to []
-            setTool(useSketchStore.getState().tool);
+          // 1st Esc when a drawing/constraint command is active: end that command
+          // and return to Select mode (reset double-tap timer so the 2nd Esc
+          // cleanly triggers the discard-sketch confirmation instead of force-exiting).
+          if (cancelActiveTool()) {
+            lastEscapeTime = 0;
+            e.preventDefault();
             return;
           }
 
-          // If confirmation dialog is showing, cancel it
+          // If confirmation dialog is already showing: fast double-tap force-exits,
+          // single Esc dismisses the confirmation and stays in sketch.
           if (pendingExit) {
+            if (isDoubleTap) {
+              lastEscapeTime = 0;
+              const status = exitSketchMode();
+              analytics.sketchAbandoned(status === "has_segments" ? "discarded" : "empty");
+              useNotificationStore.getState().addToast("Sketch cancelled", "info");
+              useUiStore.getState().setFocusZone("viewport");
+              return;
+            }
+            lastEscapeTime = now;
             cancelExit();
             return;
           }
-          // Request exit - returns true if exited immediately (empty sketch)
+
+          // 2nd Esc (no active command): trigger discard sketch confirmation
+          // (or exit immediately if sketch is empty).
+          lastEscapeTime = now;
           const exited = requestExit();
           if (exited) {
             analytics.sketchAbandoned("empty");
@@ -472,6 +502,7 @@ export function useKeyboardShortcuts() {
           }
           // If not exited, confirmation dialog will show in SketchConfirmationCorner
         } else {
+          lastEscapeTime = now;
           clearSelection();
         }
         // Always return keyboard focus to viewport on Esc

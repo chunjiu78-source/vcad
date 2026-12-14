@@ -1,5 +1,5 @@
-import { useRef, useEffect, useMemo, useState, useCallback, Suspense } from "react";
-import { Spherical, Vector3, Box3, Plane, Raycaster, Vector2, Quaternion, Matrix4, Color, TOUCH, PerspectiveCamera, WebGLRenderTarget, SRGBColorSpace, ACESFilmicToneMapping } from "three";
+import { useRef, useEffect, useLayoutEffect, useMemo, useState, useCallback, Suspense } from "react";
+import { Spherical, Vector3, Box3, Plane, Raycaster, Vector2, Quaternion, Matrix4, Color, TOUCH, PerspectiveCamera, OrthographicCamera, WebGLRenderTarget, SRGBColorSpace, ACESFilmicToneMapping } from "three";
 
 const isCoarsePointer =
   typeof window !== "undefined" &&
@@ -39,6 +39,7 @@ import { SketchPlane3D } from "./SketchPlane3D";
 import { PlaneGizmo } from "./PlaneGizmo";
 import { TransformGizmo } from "./TransformGizmo";
 import { SelectionOverlay } from "./SelectionOverlay";
+import { FacePushPullHandle } from "./FacePushPullHandle";
 import { DimensionOverlay } from "./DimensionOverlay";
 import { DfmAnnotations } from "./DfmAnnotations";
 import { CompressedFieldSlice } from "./CompressedFieldOverlay";
@@ -60,7 +61,10 @@ import type { PartInfo, CameraGoal } from "@vcad/core";
 import { useCameraControls } from "@/hooks/useCameraControls";
 import { useWebGLContextLost } from "@/hooks/useWebGLContextLost";
 import { useTheme } from "@/hooks/useTheme";
-import { useInputDeviceDetection } from "@/hooks/useInputDeviceDetection";
+import {
+  useInputDeviceDetection,
+  inferImmediateWheelDevice,
+} from "@/hooks/useInputDeviceDetection";
 import { usePhysicsSimulation } from "@/hooks/usePhysicsSimulation";
 import { useTimelinePlayback } from "@/hooks/useTimelinePlayback";
 import { useCanvasRecorder } from "@/hooks/useCanvasRecorder";
@@ -74,6 +78,10 @@ import {
   getModifiersFromEvent,
   getOrbitControlsMouseButtons,
 } from "@/lib/camera-controls";
+import {
+  distanceToOrthoZoom,
+  orthoZoomToEquivDistance,
+} from "@/lib/camera-utils";
 import type { EvaluatedInstance } from "@vcad/engine";
 import type {
   Transform3D,
@@ -405,6 +413,7 @@ export function ViewportContent({
   const renderMode = useUiStore((s) => s.renderMode);
   const raytraceAvailable = useUiStore((s) => s.raytraceAvailable);
   const sketchActive = useSketchStore((s) => s.active);
+  const editingPartId = useSketchStore((s) => s.editingPartId);
   // Board with edit focus (null when not editing). Used to skip the focused
   // board in PcbBoardBodies — PcbScene already draws that one.
   const activeBoardNodeId = useCoreElectronicsStore((s) => s.activeBoardNodeId);
@@ -429,8 +438,12 @@ export function ViewportContent({
   }, [pcbEditFocus, activeBoardNodeId, parts]);
   const xrPresenting = useXRPresenting();
   const orbitRef = useRef<OrbitControlsImpl>(null);
-  const { camera, invalidate } = useThree();
+  const { camera, get, set, invalidate } = useThree();
   const { isDark } = useTheme();
+  const projectionMode = useCameraSettingsStore((s) => s.projectionMode);
+  const perspCamRef = useRef<PerspectiveCamera | null>(null);
+  const orthoCamRef = useRef<OrthographicCamera | null>(null);
+  const activeProjectionRef = useRef<"perspective" | "orthographic">("perspective");
 
   // Camera uses standard Three.js Y-up; the rotation group on geometry handles Z-up → Y-up
   // (no need to change camera.up from default [0,1,0])
@@ -459,6 +472,7 @@ export function ViewportContent({
   // Target animation for orbit focus
   const targetGoalRef = useRef(new Vector3());
   const distanceGoalRef = useRef<number | null>(null);
+  const zoomGoalRef = useRef<number | null>(null);
   const isAnimatingTargetRef = useRef(false);
 
   // Camera position goal for face-aligned view
@@ -472,6 +486,7 @@ export function ViewportContent({
     if (!isAnimatingTargetRef.current) return;
     isAnimatingTargetRef.current = false;
     distanceGoalRef.current = null;
+    zoomGoalRef.current = null;
     cameraPositionGoalRef.current = null;
     if (orbitRef.current) orbitRef.current.enabled = true;
     setIsCameraMoving(false);
@@ -724,13 +739,24 @@ export function ViewportContent({
           const distance =
             (selectionInfo.radius / Math.sin(fitFov / 2)) * padding;
           distanceGoalRef.current = Math.max(camera.near * 2, distance);
+          zoomGoalRef.current = null;
+        } else if (camera instanceof OrthographicCamera) {
+          const vFov = (50 * Math.PI) / 180;
+          const aspect = Math.max(0.1, viewportSize.width / Math.max(1, viewportSize.height));
+          const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+          const fitFov = Math.min(vFov, hFov);
+          const equivDist = (selectionInfo.radius / Math.sin(fitFov / 2)) * padding;
+          distanceGoalRef.current = null;
+          zoomGoalRef.current = distanceToOrthoZoom(camera, equivDist);
         } else {
           distanceGoalRef.current = selectionInfo.radius * 3 * padding;
+          zoomGoalRef.current = null;
         }
       } else {
         // pan-only — leave the distance goal untouched. The lerp loop
         // honors a null distanceGoal by skipping its update.
         distanceGoalRef.current = null;
+        zoomGoalRef.current = null;
       }
       isAnimatingTargetRef.current = true;
       setIsCameraMoving(true);
@@ -744,6 +770,7 @@ export function ViewportContent({
     const target = orbitRef.current.target;
     const targetGoal = targetGoalRef.current;
     const distanceGoal = distanceGoalRef.current;
+    const zoomGoal = zoomGoalRef.current;
     const cameraPositionGoal = cameraPositionGoalRef.current;
     const lerpFactor = 0.1;
 
@@ -766,6 +793,11 @@ export function ViewportContent({
       camera.position.copy(target).add(offset);
     }
 
+    if (zoomGoal !== null && camera instanceof OrthographicCamera) {
+      camera.zoom = camera.zoom + (zoomGoal - camera.zoom) * lerpFactor;
+      camera.updateProjectionMatrix();
+    }
+
     // Stop animating when close enough
     const targetDone = target.distanceTo(targetGoal) < 0.01;
     const distanceDone =
@@ -774,20 +806,29 @@ export function ViewportContent({
         offsetRef.current.subVectors(camera.position, target).length() -
           distanceGoal,
       ) < 0.1;
+    const zoomDone =
+      zoomGoal === null ||
+      !(camera instanceof OrthographicCamera) ||
+      Math.abs(camera.zoom - zoomGoal) < Math.max(0.005, zoomGoal * 0.01);
     const positionDone =
       cameraPositionGoal === null ||
       camera.position.distanceTo(cameraPositionGoal) < 0.1;
 
-    if (targetDone && distanceDone && positionDone) {
+    if (targetDone && distanceDone && zoomDone && positionDone) {
       target.copy(targetGoal);
       if (cameraPositionGoal) {
         camera.position.copy(cameraPositionGoal);
         camera.quaternion.copy(goalQuatRef.current);
       }
+      if (zoomGoal !== null && camera instanceof OrthographicCamera) {
+        camera.zoom = zoomGoal;
+        camera.updateProjectionMatrix();
+      }
       // Re-enable OrbitControls now that animation is complete
       if (orbitRef.current) orbitRef.current.enabled = true;
       isAnimatingTargetRef.current = false;
       distanceGoalRef.current = null;
+      zoomGoalRef.current = null;
       cameraPositionGoalRef.current = null;
       // Re-enable expensive effects now that animation is complete
       setIsCameraMoving(false);
@@ -995,9 +1036,38 @@ export function ViewportContent({
       }
 
       const target = controls.target;
+      const factor = Math.max(0.05, 1 + delta);
+
+      if (camera instanceof OrthographicCamera) {
+        const oldZoom = Math.max(0.02, camera.zoom);
+        const newZoom = Math.max(0.02, Math.min(500, oldZoom / factor));
+
+        if (zoomBehavior.zoomTowardsCursor) {
+          const rect = domElement.getBoundingClientRect();
+          mouseRef.current.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          mouseRef.current.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+          raycasterRef.current.setFromCamera(mouseRef.current, camera);
+          const lookDir = new Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+          const targetPlane = new Plane().setFromNormalAndCoplanarPoint(lookDir, target);
+          const cursorPoint = cursorPointRef.current;
+          if (raycasterRef.current.ray.intersectPlane(targetPlane, cursorPoint)) {
+            const zoomFactor = 1 - oldZoom / newZoom;
+            const shift = cursorPoint.clone().sub(target).multiplyScalar(zoomFactor * 0.5);
+            target.add(shift);
+            camera.position.add(shift);
+          }
+        }
+
+        camera.zoom = newZoom;
+        camera.updateProjectionMatrix();
+        scheduleUpdate();
+        return;
+      }
+
       const offset = offsetRef.current.subVectors(camera.position, target);
       const distance = offset.length();
-      const newDistance = Math.max(1, distance * (1 + delta));
+      const newDistance = Math.max(1, distance * factor);
 
       if (zoomBehavior.zoomTowardsCursor) {
         // Zoom toward cursor position
@@ -1024,11 +1094,16 @@ export function ViewportContent({
     // Pan implementation
     const performPan = (dx: number, dy: number) => {
       const target = controls.target;
-      const offset = offsetRef.current.subVectors(camera.position, target);
-      const distance = offset.length();
-
-      // Scale pan speed by distance so it feels consistent at any zoom
-      const panSpeed = distance * 0.002;
+      let panSpeed: number;
+      if (camera instanceof OrthographicCamera) {
+        const visibleHeight = (camera.top - camera.bottom) / Math.max(0.02, camera.zoom);
+        panSpeed = visibleHeight / Math.max(1, domElement.clientHeight);
+      } else {
+        const offset = offsetRef.current.subVectors(camera.position, target);
+        const distance = offset.length();
+        // Scale pan speed by distance so it feels consistent at any zoom
+        panSpeed = distance * 0.002;
+      }
 
       // Get camera's right and up vectors in world space
       const right = new Vector3();
@@ -1098,17 +1173,29 @@ export function ViewportContent({
         dy *= 100;
       } // pages → pixels
 
+      // Classify obvious mouse/trackpad scroll on the very first event before
+      // matching bindings, so the first scroll tick never orbits by mistake.
+      let scrollDevice = effectiveDevice;
+      const camStore = useCameraSettingsStore.getState();
+      if (camStore.inputDevice === "auto" && camStore.detectedDevice === null) {
+        const immediate = inferImmediateWheelDevice(e);
+        if (immediate) {
+          camStore.setDetectedDevice(immediate);
+          scrollDevice = immediate;
+        }
+      }
+
       // Get modifiers and match to action
       const modifiers = getModifiersFromEvent(e);
       const action = matchScrollBinding(
         controlScheme.scrollBindings,
         modifiers,
-        effectiveDevice,
+        scrollDevice,
       );
 
       // Check if trackpad orbit is enabled for this scheme
       const useTrackpadOrbit =
-        controlScheme.trackpadOrbitEnabled && effectiveDevice === "trackpad";
+        controlScheme.trackpadOrbitEnabled && scrollDevice === "trackpad";
 
       switch (action) {
         case "zoom":
@@ -1315,7 +1402,13 @@ export function ViewportContent({
 
       targetGoalRef.current.copy(wCentroid);
       cameraPositionGoalRef.current = cameraPos;
-      distanceGoalRef.current = viewDistance;
+      if (camera instanceof OrthographicCamera) {
+        distanceGoalRef.current = null;
+        zoomGoalRef.current = distanceToOrthoZoom(camera, viewDistance);
+      } else {
+        distanceGoalRef.current = viewDistance;
+        zoomGoalRef.current = null;
+      }
 
       // Compute goal quaternion for smooth orientation interpolation (zero roll)
       computeLevelQuaternion(cameraPos, wCentroid, goalQuatRef.current);
@@ -1364,6 +1457,7 @@ export function ViewportContent({
       targetGoalRef.current.copy(targetVec);
       cameraPositionGoalRef.current = cameraPos;
       distanceGoalRef.current = null; // Don't override distance when we have explicit position
+      zoomGoalRef.current = null;
 
       // Compute goal quaternion for smooth orientation interpolation (zero roll)
       computeLevelQuaternion(cameraPos, targetVec, goalQuatRef.current);
@@ -1435,7 +1529,13 @@ export function ViewportContent({
         cz + wNormal.z * viewDistance,
       );
       cameraPositionGoalRef.current = cameraPos;
-      distanceGoalRef.current = viewDistance;
+      if (camera instanceof OrthographicCamera) {
+        distanceGoalRef.current = null;
+        zoomGoalRef.current = distanceToOrthoZoom(camera, viewDistance);
+      } else {
+        distanceGoalRef.current = viewDistance;
+        zoomGoalRef.current = null;
+      }
 
       computeLevelQuaternion(cameraPos, targetGoalRef.current, goalQuatRef.current);
 
@@ -1466,6 +1566,90 @@ export function ViewportContent({
   const gl = useThree((s) => s.gl);
   const r3fScene = useThree((s) => s.scene);
   const viewportSize = useThree((s) => s.size);
+
+  // Seamless Perspective ↔ Orthographic camera switching for 3D modeling mode.
+  useLayoutEffect(() => {
+    if (mode !== "3d") return;
+    const state = get();
+    const curCam = state.camera;
+    if (!perspCamRef.current && curCam instanceof PerspectiveCamera) {
+      perspCamRef.current = curCam;
+    }
+    const persp = perspCamRef.current;
+    if (!persp) return;
+
+    const aspect = Math.max(0.1, state.size.width / Math.max(1, state.size.height));
+    if (!orthoCamRef.current) {
+      const initDist = Math.max(1, persp.position.length());
+      const initHalfH = initDist * Math.tan(((persp.fov || 50) * Math.PI) / 360);
+      orthoCamRef.current = new OrthographicCamera(
+        -initHalfH * aspect,
+        initHalfH * aspect,
+        initHalfH,
+        -initHalfH,
+        -5000,
+        10000,
+      );
+      orthoCamRef.current.position.copy(persp.position);
+      orthoCamRef.current.up.copy(persp.up);
+      orthoCamRef.current.quaternion.copy(persp.quaternion);
+    }
+    const ortho = orthoCamRef.current;
+
+    if (activeProjectionRef.current === projectionMode) return;
+    activeProjectionRef.current = projectionMode;
+
+    const target = orbitRef.current?.target?.clone() ?? new Vector3(0, 0, 0);
+    if (projectionMode === "orthographic") {
+      const dist = Math.max(1, persp.position.distanceTo(target));
+      const halfH = dist * Math.tan(((persp.fov || 50) * Math.PI) / 360);
+      ortho.left = -halfH * aspect;
+      ortho.right = halfH * aspect;
+      ortho.top = halfH;
+      ortho.bottom = -halfH;
+      ortho.near = -5000;
+      ortho.far = 10000;
+      ortho.zoom = 1;
+      ortho.position.copy(persp.position);
+      ortho.up.copy(persp.up);
+      ortho.lookAt(target);
+      ortho.updateProjectionMatrix();
+      set({ camera: ortho });
+      if (orbitRef.current) {
+        orbitRef.current.object = ortho;
+        orbitRef.current.update();
+      }
+    } else {
+      const equivDist = orthoZoomToEquivDistance(ortho, persp.fov || 50);
+      const dir = ortho.position.clone().sub(target);
+      if (dir.lengthSq() < 1e-6) dir.set(1, 1, 1);
+      dir.normalize();
+      persp.position.copy(target).addScaledVector(dir, equivDist);
+      persp.up.copy(ortho.up);
+      persp.aspect = aspect;
+      persp.lookAt(target);
+      persp.updateProjectionMatrix();
+      set({ camera: persp });
+      if (orbitRef.current) {
+        orbitRef.current.object = persp;
+        orbitRef.current.update();
+      }
+    }
+    invalidate();
+  }, [mode, projectionMode, get, set, invalidate]);
+
+  // Keep OrthographicCamera frustum aspect synced on viewport resize.
+  useEffect(() => {
+    if (mode !== "3d") return;
+    const ortho = orthoCamRef.current;
+    if (!ortho) return;
+    const aspect = Math.max(0.1, viewportSize.width / Math.max(1, viewportSize.height));
+    const halfH = (ortho.top - ortho.bottom) / 2;
+    ortho.left = -halfH * aspect;
+    ortho.right = halfH * aspect;
+    ortho.updateProjectionMatrix();
+    if (projectionMode === "orthographic") invalidate();
+  }, [mode, projectionMode, viewportSize.width, viewportSize.height, invalidate]);
   // When the browser drops the WebGL context (Safari under GPU pressure, tab
   // restore, too many live contexts) the postprocessing EffectComposer crashes
   // reading `renderer.getContext().getContextAttributes().alpha` off the dead
@@ -2019,8 +2203,10 @@ export function ViewportContent({
                   const partInfo = parts[rootIdx];
                   if (!partInfo) return null;
                   // The focused board renders via PcbScene's unified kernel
-                  // meshes instead of its merged solid.
-                  if (partInfo.id === focusedBoardPartId) return null;
+                  // meshes instead of its merged solid. Likewise, when re-editing
+                  // an existing feature's sketch, hide its 3D solid so the sketch
+                  // and solid never overlap in the viewport.
+                  if (partInfo.id === focusedBoardPartId || partInfo.id === editingPartId) return null;
                   return (
                     <SceneMesh
                       key={partInfo.id}
@@ -2063,6 +2249,9 @@ export function ViewportContent({
 
           {/* Selection bounding box overlay */}
           <SelectionOverlay />
+
+          {/* Interactive Push/Pull arrow handle on selected planar faces */}
+          <FacePushPullHandle orbitControls={orbitRef} />
 
           {/* Dimension annotations for primitives */}
           <DimensionOverlay />
@@ -2140,7 +2329,7 @@ export function ViewportContent({
           );
         }
         return (
-          <PostProcessingBoundary>
+          <PostProcessingBoundary key={projectionMode}>
             <EffectComposer>{effects}</EffectComposer>
           </PostProcessingBoundary>
         );

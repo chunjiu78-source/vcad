@@ -410,8 +410,8 @@ export interface SketchState {
   segments: SketchSegment2D[];
   /** Constraints on the sketch */
   constraints: SketchConstraint[];
-  /** Current drawing tool */
-  tool: "line" | "rectangle" | "circle";
+  /** Current drawing or selection tool */
+  tool: "select" | "line" | "rectangle" | "circle";
   /** Current constraint tool (when applying constraints) */
   constraintTool: ConstraintTool;
   /** Points accumulated for current shape */

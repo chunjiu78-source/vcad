@@ -12,6 +12,13 @@ const nextConfig = {
       topLevelAwait: true,
     };
 
+    // Resolve TypeScript ESM relative `.js` imports inside transpiled workspace packages
+    config.resolve.extensionAlias = {
+      ...config.resolve.extensionAlias,
+      ".js": [".ts", ".tsx", ".js"],
+      ".jsx": [".tsx", ".jsx"],
+    };
+
     // Handle WASM files
     config.module.rules.push({
       test: /\.wasm$/,

@@ -10,6 +10,7 @@
  */
 
 import { create } from "zustand";
+import { useEngineStore, useDocumentStore } from "@vcad/core";
 import {
   runDfm,
   type DfmReport,
@@ -19,6 +20,7 @@ import {
 import type { Document } from "@vcad/ir";
 
 const RUN_DEBOUNCE_MS = 250;
+let runGeneration = 0;
 
 interface DfmStoreState {
   /** Most recent report; null until the first run completes. */
@@ -81,17 +83,36 @@ export const useDfmStore = create<DfmStoreState>((set, get) => ({
 
   scheduleRun: (doc) => {
     if (!get().enabled) return;
+    const docState = useDocumentStore.getState();
+    if (docState.isParameterDragging || docState.isTransientEval) return;
+    if (doc.roots.length === 0) {
+      if (runTimer) {
+        clearTimeout(runTimer);
+        runTimer = null;
+      }
+      ++runGeneration;
+      pendingDoc = null;
+      set({ report: null, running: false, error: null });
+      return;
+    }
     pendingDoc = doc;
     if (runTimer) clearTimeout(runTimer);
     runTimer = setTimeout(async () => {
       runTimer = null;
       const docToRun = pendingDoc;
       if (!docToRun) return;
+      const gen = ++runGeneration;
       set({ running: true, error: null });
       try {
-        const report = await runDfm(docToRun, { process: get().process });
+        const engine = useEngineStore.getState().engine;
+        const opts = { process: get().process };
+        const report = engine
+          ? await engine.runDfm(docToRun, opts)
+          : await runDfm(docToRun, opts);
+        if (gen !== runGeneration) return;
         set({ report, running: false });
       } catch (e) {
+        if (gen !== runGeneration) return;
         set({
           running: false,
           error: e instanceof Error ? e.message : String(e),

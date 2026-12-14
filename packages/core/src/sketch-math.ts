@@ -473,18 +473,49 @@ export function computeSketchBounds(
   return { minU, maxU, minV, maxV };
 }
 
-/** Build an N-sided polygonal approximation of a circle as arc segments. */
+export interface CircleSegmentOptions {
+  /** Maximum chord sagitta (radial) error in mm. Default: 0.08 mm. */
+  tolerance?: number;
+  /** Minimum segment count (rounded up to multiple of 4). Default: 8. */
+  min?: number;
+  /** Maximum segment count. Default: 32. */
+  max?: number;
+}
+
+/**
+ * Compute an adaptive segment count for a circle/arc from its radius and a
+ * chord-error (sagitta) tolerance: N >= pi / acos(1 - tol / r), rounded up to
+ * a multiple of 4 so cardinal axis points stay aligned.
+ */
+export function computeCircleSegments(
+  radius: number,
+  options: CircleSegmentOptions = {},
+): number {
+  const tolerance = options.tolerance ?? 0.08;
+  const min = options.min ?? 8;
+  const max = options.max ?? 32;
+  if (!Number.isFinite(radius) || radius <= 0) return min;
+
+  const clampedRatio = Math.min(0.5, Math.max(1e-6, tolerance / radius));
+  const raw = Math.ceil(Math.PI / Math.acos(1 - clampedRatio));
+  const aligned = Math.ceil(raw / 4) * 4;
+  return Math.max(min, Math.min(max, aligned));
+}
+
+/** Build an N-sided polygonal approximation of a circle as arc segments.
+ *  When `segments` is omitted, chooses an adaptive count from `radius`. */
 export function buildCircle(
   center: Vec2,
   radius: number,
-  segments: number = 32,
+  segments?: number,
 ): SketchSegment2D[] {
+  const count = segments ?? computeCircleSegments(radius);
   const wasm = kernel();
   if (wasm?.sketchCircleSegments) {
-    const raw = wasm.sketchCircleSegments(center.x, center.y, radius, segments);
+    const raw = wasm.sketchCircleSegments(center.x, center.y, radius, count);
     return JSON.parse(raw) as SketchSegment2D[];
   }
-  const n = Math.max(3, segments);
+  const n = Math.max(3, count);
   const out: SketchSegment2D[] = [];
   for (let i = 0; i < n; i++) {
     const a0 = (2 * Math.PI * i) / n;
@@ -502,6 +533,129 @@ export function buildCircle(
       center,
       ccw: true,
     });
+  }
+  return out;
+}
+
+export interface HelixSweepNormalizeOptions {
+  /** Maximum effective profile vertex count after Rust arc tessellation. Default: 32. */
+  maxVertices?: number;
+  /** Helix turn count; when provided, circle/arc profiles are bounded adaptively as line chords. */
+  turns?: number;
+}
+
+/**
+ * Reduce dense arc chains (such as 16–32 arc circles) before Helix sweep so
+ * downstream `arc_segments = 8` tessellation stays within ~32 profile vertices
+ * instead of exploding into 20k+ bilinear BRep faces.
+ *
+ * When `turns` is provided, circular/arc profiles are converted directly to
+ * bounded `Line` chord segments (`8–16` sides depending on turns) so Rust does
+ * not re-subdivide every arc by `arc_segments = 8` on top of `(turns * 48)` path steps.
+ */
+export function normalizeSegmentsForHelixSweep(
+  segments: SketchSegment2D[],
+  maxVerticesOrOptions: number | HelixSweepNormalizeOptions = 32,
+): SketchSegment2D[] {
+  const opts =
+    typeof maxVerticesOrOptions === "number"
+      ? { maxVertices: maxVerticesOrOptions }
+      : maxVerticesOrOptions;
+  const turns = opts.turns;
+  const adaptiveCap =
+    turns !== undefined && Number.isFinite(turns) && turns > 0
+      ? Math.max(8, Math.min(16, Math.round(32 / Math.max(1, turns))))
+      : undefined;
+  const maxVertices = opts.maxVertices ?? adaptiveCap ?? 32;
+
+  const arcCount = segments.filter((s) => s.type === "Arc").length;
+  const lineCount = segments.length - arcCount;
+  if (arcCount === 0) {
+    return segments;
+  }
+  if (adaptiveCap === undefined && lineCount + arcCount * 8 <= maxVertices) {
+    return segments;
+  }
+
+  // When turns is omitted (legacy callers/tests), collapse a full circle of many
+  // small arcs into 4 quarter-arcs (4 * 8 = 32 sides). When turns is known,
+  // convert to exact `adaptiveCap` chord Lines so Rust's `arc_segments=8` won't
+  // multiply the triangle count by 4-8x.
+  if (arcCount === segments.length && segments.length >= 4) {
+    const first = segments[0]!;
+    if (first.type === "Arc") {
+      const r0 = Math.hypot(first.start.x - first.center.x, first.start.y - first.center.y);
+      const isSingleCircle = segments.every((s) => {
+        if (s.type !== "Arc") return false;
+        const r = Math.hypot(s.start.x - s.center.x, s.start.y - s.center.y);
+        return (
+          Math.hypot(s.center.x - first.center.x, s.center.y - first.center.y) < 1e-4 &&
+          Math.abs(r - r0) < 1e-3 &&
+          s.ccw === first.ccw
+        );
+      });
+      const last = segments[segments.length - 1]!;
+      if (
+        isSingleCircle &&
+        Math.hypot(first.start.x - last.end.x, first.start.y - last.end.y) < 1e-3
+      ) {
+        if (adaptiveCap === undefined) {
+          if (segments.length >= 8) {
+            return buildCircle(first.center, r0, 4);
+          }
+          return segments;
+        }
+        const n = adaptiveCap;
+        const baseAngle = Math.atan2(first.start.y - first.center.y, first.start.x - first.center.x);
+        const dir = first.ccw ? 1 : -1;
+        const circleLines: SketchSegment2D[] = [];
+        for (let i = 0; i < n; i++) {
+          const a0 = baseAngle + dir * ((2 * Math.PI * i) / n);
+          const a1 = baseAngle + dir * ((2 * Math.PI * ((i + 1) % n)) / n);
+          circleLines.push({
+            type: "Line",
+            start: {
+              x: first.center.x + r0 * Math.cos(a0),
+              y: first.center.y + r0 * Math.sin(a0),
+            },
+            end: {
+              x: first.center.x + r0 * Math.cos(a1),
+              y: first.center.y + r0 * Math.sin(a1),
+            },
+          });
+        }
+        return circleLines;
+      }
+    }
+  }
+
+  // Fallback for arbitrary shapes with arcs: convert arcs to chord lines within budget.
+  const stepsPerArc = Math.max(
+    1,
+    Math.min(8, Math.floor(Math.max(1, maxVertices - lineCount) / arcCount)),
+  );
+  const out: SketchSegment2D[] = [];
+  for (const seg of segments) {
+    if (seg.type === "Line") {
+      out.push(seg);
+      continue;
+    }
+    const r = Math.hypot(seg.start.x - seg.center.x, seg.start.y - seg.center.y);
+    const a0 = Math.atan2(seg.start.y - seg.center.y, seg.start.x - seg.center.x);
+    const a1 = Math.atan2(seg.end.y - seg.center.y, seg.end.x - seg.center.x);
+    let sweep = a1 - a0;
+    if (seg.ccw && sweep < 0) sweep += 2 * Math.PI;
+    if (!seg.ccw && sweep > 0) sweep -= 2 * Math.PI;
+    let prev = seg.start;
+    for (let k = 1; k <= stepsPerArc; k++) {
+      const a = a0 + (sweep * k) / stepsPerArc;
+      const next =
+        k === stepsPerArc
+          ? seg.end
+          : { x: seg.center.x + r * Math.cos(a), y: seg.center.y + r * Math.sin(a) };
+      out.push({ type: "Line", start: prev, end: next });
+      prev = next;
+    }
   }
   return out;
 }

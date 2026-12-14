@@ -43,9 +43,10 @@ export function useOperationPreview() {
     }
 
     let scheduled: number | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
 
-    function schedule() {
+    function runNow() {
       if (scheduled !== null) return;
       scheduled = requestAnimationFrame(() => {
         scheduled = null;
@@ -149,11 +150,27 @@ export function useOperationPreview() {
       });
     }
 
+    function schedule() {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (latest.current.pendingOperation?.kind === "sweep") {
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          if (!cancelled) runNow();
+        }, 120);
+      } else {
+        runNow();
+      }
+    }
+
     // Initial paint + reschedule on dependency change.
     schedule();
 
     return () => {
       cancelled = true;
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
       if (scheduled !== null) cancelAnimationFrame(scheduled);
       setPreviewMesh(null);
     };

@@ -10,7 +10,7 @@ import {
   primeKernelWasm,
   type VcadFile,
 } from "@vcad/core";
-import { initializeGpu, initializeRayTracer } from "@vcad/engine";
+import { initializeGpu, initializeRayTracer, hasHelixSweep } from "@vcad/engine";
 import { registerSW } from "virtual:pwa-register";
 
 import { useBootStore } from "@/stores/boot-store";
@@ -463,7 +463,7 @@ async function evaluateInitialScene(engine: Engine): Promise<void> {
  */
 function scheduleDeferredClash(engine: Engine): void {
   const docBefore = useDocumentStore.getState().document;
-  if (docBefore.roots.length === 0) return;
+  if (docBefore.roots.length === 0 || hasHelixSweep(docBefore)) return;
   engine
     .evaluateAsync(withParameters(docBefore), { skipClashDetection: false })
     .then((scene) => {

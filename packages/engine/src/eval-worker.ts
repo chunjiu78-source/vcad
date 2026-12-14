@@ -13,7 +13,12 @@
  *   ← {type: 'error', id, message}                       — evaluation error
  */
 
-import { evaluateDocument as evaluateDocumentTS } from "./evaluate.js";
+import {
+  evaluateDocument as evaluateDocumentTS,
+  boundHelixSweepNodes,
+  hasHelixSweep,
+} from "./evaluate.js";
+import { runDfmWithKernel, type RunDfmOptions } from "./dfm.js";
 import type { EvaluatedScene } from "./mesh.js";
 import type { Document } from "@vcad/ir";
 import {
@@ -24,6 +29,9 @@ import {
 } from "./scene-convert.js";
 
 type WasmEvaluateDocumentFn = (docJson: string, skipClashDetection: boolean) => WasmEvaluatedScene;
+/** The raw loaded WASM module (used by DFM and worker helpers) */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let rawWasmModule: any = null;
 /** The kernel module for the TS evaluator fallback */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let kernelModule: any = null;
@@ -45,23 +53,27 @@ let evaluatorMode: "wasm" | "ts" = "ts";
 
 /** Run evaluation using whichever path is available. */
 function evaluate(docJson: string, skipClashDetection: boolean): EvaluatedScene {
+  const parsed: Document = JSON.parse(docJson);
+  const boundedDoc = boundHelixSweepNodes(parsed);
+  const boundedJson = boundedDoc === parsed ? docJson : JSON.stringify(boundedDoc);
+  // Pairwise BRep intersections with a Helix sweep take tens of seconds and can OOM workers.
+  const effectiveSkipClash = skipClashDetection || hasHelixSweep(boundedDoc);
+
   // Fast path: native WASM evaluator (with fallback to TS on failure)
   if (evaluatorMode === "wasm" && wasmEvaluateDocument) {
     try {
       const result = incremental
-        ? incremental.evaluate(docJson, skipClashDetection)
-        : wasmEvaluateDocument(docJson, skipClashDetection);
+        ? incremental.evaluate(boundedJson, effectiveSkipClash)
+        : wasmEvaluateDocument(boundedJson, effectiveSkipClash);
       const scene = wasmResultToScene(result);
-      const doc: Document = JSON.parse(docJson);
-      return postProcessScene(scene, doc, kernelModule);
+      return postProcessScene(scene, boundedDoc, kernelModule);
     } catch {
       // WASM evaluator failed — fall through to TS evaluator
     }
   }
 
   // Fallback: TS evaluator (still uses WASM Solid class for primitives/booleans)
-  const doc: Document = JSON.parse(docJson);
-  return evaluateDocumentTS(doc, kernelModule, { skipClashDetection });
+  return evaluateDocumentTS(boundedDoc, kernelModule, { skipClashDetection: effectiveSkipClash });
 }
 
 self.onmessage = async (e: MessageEvent) => {
@@ -80,6 +92,7 @@ self.onmessage = async (e: MessageEvent) => {
         await wasm.default();
       }
 
+      rawWasmModule = wasm;
       // Build kernel module for TS evaluator
       kernelModule = {
         Solid: wasm.Solid,
@@ -107,6 +120,26 @@ self.onmessage = async (e: MessageEvent) => {
     return;
   }
 
+  if (type === "run_dfm") {
+    const { id, docJson, opts } = e.data as {
+      id: string;
+      docJson: string;
+      opts: RunDfmOptions;
+    };
+    if (!rawWasmModule) {
+      self.postMessage({ type: "error", id, message: "Worker not initialized" });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(docJson) as Document;
+      const report = runDfmWithKernel(parsed, rawWasmModule, opts);
+      self.postMessage({ type: "dfm_result", id, report });
+    } catch (err) {
+      self.postMessage({ type: "error", id, message: String(err) });
+    }
+    return;
+  }
+
   if (type === "evaluate") {
     const { id, docJson, skipClashDetection } = e.data;
     if (!kernelModule) {
@@ -122,6 +155,26 @@ self.onmessage = async (e: MessageEvent) => {
         { type: "result", id, scene, workerTotalMs },
         transferables,
       );
+    } catch (err) {
+      self.postMessage({ type: "error", id, message: String(err) });
+    }
+    return;
+  }
+
+  if (type === "run_dfm") {
+    const { id, docJson, opts } = e.data as {
+      id: string;
+      docJson: string;
+      opts: RunDfmOptions;
+    };
+    if (!rawWasmModule) {
+      self.postMessage({ type: "error", id, message: "Worker not initialized" });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(docJson) as Document;
+      const report = runDfmWithKernel(parsed, rawWasmModule, opts);
+      self.postMessage({ type: "dfm_result", id, report });
     } catch (err) {
       self.postMessage({ type: "error", id, message: String(err) });
     }

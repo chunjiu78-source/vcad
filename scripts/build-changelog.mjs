@@ -14,9 +14,9 @@
  * entries on the same day are stable.
  */
 
-import { readFileSync, writeFileSync, readdirSync } from "fs";
+import { readFileSync, writeFileSync, readdirSync, lstatSync, existsSync } from "fs";
 import { join, dirname } from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, "..");
@@ -48,8 +48,15 @@ export function buildChangelog() {
 }
 
 // When run directly, write the rolled-up file.
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const data = buildChangelog();
-  writeFileSync(outFile, JSON.stringify(data, null, 2) + "\n");
+  const json = JSON.stringify(data, null, 2) + "\n";
+  writeFileSync(outFile, json);
+  // Windows checkouts without symlink support materialize packages/core/src/CHANGELOG.json
+  // as a plain text file containing the symlink target; keep it populated with JSON.
+  const coreChangelog = join(root, "packages", "core", "src", "CHANGELOG.json");
+  if (existsSync(coreChangelog) && !lstatSync(coreChangelog).isSymbolicLink()) {
+    writeFileSync(coreChangelog, json);
+  }
   console.log(`[changelog] wrote ${data.entries.length} entries to CHANGELOG.json`);
 }

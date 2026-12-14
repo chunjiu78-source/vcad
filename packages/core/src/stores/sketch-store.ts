@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Vec2, Vec3, SketchSegment2D, SketchConstraint } from "@vcad/ir";
+import type { Vec2, Vec3, SketchSegment2D, SketchConstraint, EntityRef } from "@vcad/ir";
 import type { SketchPlane, SketchState, ConstraintTool, ConstraintStatus, FaceInfo } from "../types.js";
 import { computePlaneFromFace, getSketchPlaneDirections } from "../types.js";
 import { getKernelWasm, getKernelWasmSync } from "../wasm-singleton.js";
@@ -71,6 +71,8 @@ export interface SketchStore extends SketchState {
   // operation params section of the PropertyManager *and* the continuous
   // downstream preview hook.
   pendingOperation: PendingOperation | null;
+  /** Part ID being re-edited when editing an existing Extrude/Revolve/Sweep sketch. */
+  editingPartId: string | null;
 
   // Actions
   undoSketch: () => void;
@@ -81,19 +83,38 @@ export interface SketchStore extends SketchState {
   selectFace: (face: FaceInfo) => void;
   cancelFaceSelection: () => void;
   enterSketchMode: (plane: SketchPlane, origin?: Vec3, flipped?: boolean) => void;
+  /** Enter sketch mode pre-populated with an existing feature's sketch for re-editing. */
+  enterSketchEdit: (
+    partId: string,
+    plane: SketchPlane,
+    origin: Vec3,
+    segments: SketchSegment2D[],
+    pendingOp: PendingOperation,
+    constraints?: SketchConstraint[],
+  ) => void;
   exitSketchMode: () => SketchExitStatus;
   requestExit: () => boolean; // Returns true if immediate exit, false if needs confirmation
   confirmExit: () => SketchExitStatus;
   cancelExit: () => void;
   setTool: (tool: SketchState["tool"]) => void;
+  /** End any active drawing or constraint tool and return to Select mode. Returns true if a tool was active. */
+  cancelActiveTool: () => boolean;
   addPoint: (point: Vec2) => void;
   finishShape: () => void;
   clearSketch: () => void;
+  /** Remove the specified sketch segments, pruning/remapping affected constraints. */
+  removeSegments: (indices: number[]) => void;
+  /** Remove all currently selected sketch segments. */
+  removeSelectedSegments: () => void;
+  /** Remove the connected contour/loop containing the given segment index. */
+  removeConnectedLoop: (segmentIndex: number) => void;
   addRectangle: (p1: Vec2, p2: Vec2) => void;
   addCircle: (center: Vec2, radius: number, segments?: number) => void;
   // Constraint actions
   setConstraintTool: (tool: ConstraintTool) => void;
   toggleSegmentSelection: (index: number) => void;
+  /** Set or append selected segment indices. */
+  selectSegments: (indices: number[], additive?: boolean) => void;
   clearSelection: () => void;
   addConstraint: (constraint: SketchConstraint) => void;
   removeConstraint: (index: number) => void;
@@ -139,7 +160,7 @@ const makeRectangleSegments = (p1: Vec2, p2: Vec2): SketchSegment2D[] =>
 const makeCircleSegments = (
   center: Vec2,
   radius: number,
-  n: number = 32,
+  n?: number,
 ): SketchSegment2D[] => buildCircle(center, radius, n);
 
 let profileIdCounter = 0;
@@ -161,6 +182,103 @@ function computeConstraintStatus(
 
   // Constraints exist and solved = fully constrained
   return "solved";
+}
+
+function pointsClose(a: Vec2, b: Vec2, tolerance = 1e-4): boolean {
+  return Math.hypot(a.x - b.x, a.y - b.y) <= tolerance;
+}
+
+/**
+ * Find all segment indices in the connected component (loop or chain) containing `startIndex`.
+ */
+export function findConnectedSegmentIndices(
+  segments: SketchSegment2D[],
+  startIndex: number,
+  tolerance = 1e-4,
+): number[] {
+  if (startIndex < 0 || startIndex >= segments.length) return [];
+
+  const visited = new Set<number>([startIndex]);
+  const queue: number[] = [startIndex];
+
+  while (queue.length > 0) {
+    const idx = queue.shift()!;
+    const seg = segments[idx]!;
+    for (let j = 0; j < segments.length; j++) {
+      if (visited.has(j)) continue;
+      const other = segments[j]!;
+      if (
+        pointsClose(seg.start, other.start, tolerance) ||
+        pointsClose(seg.start, other.end, tolerance) ||
+        pointsClose(seg.end, other.start, tolerance) ||
+        pointsClose(seg.end, other.end, tolerance)
+      ) {
+        visited.add(j);
+        queue.push(j);
+      }
+    }
+  }
+
+  return Array.from(visited).sort((a, b) => a - b);
+}
+
+function remapEntityRef(
+  ref: EntityRef,
+  indexMap: Map<number, number>,
+): EntityRef | null {
+  if (ref.type === "Point") return ref;
+  const mapped = indexMap.get(ref.index);
+  return mapped === undefined ? null : { ...ref, index: mapped };
+}
+
+/**
+ * Drop constraints referencing removed segments and remap surviving segment indices.
+ */
+export function remapConstraintsAfterSegmentRemoval(
+  constraints: SketchConstraint[],
+  indexMap: Map<number, number>,
+): SketchConstraint[] {
+  const out: SketchConstraint[] = [];
+  for (const c of constraints) {
+    switch (c.type) {
+      case "Horizontal":
+      case "Vertical":
+      case "Length": {
+        const line = indexMap.get(c.line);
+        if (line !== undefined) out.push({ ...c, line });
+        break;
+      }
+      case "Parallel":
+      case "Perpendicular":
+      case "EqualLength":
+      case "Angle": {
+        const lineA = indexMap.get(c.lineA);
+        const lineB = indexMap.get(c.lineB);
+        if (lineA !== undefined && lineB !== undefined) {
+          out.push({ ...c, lineA, lineB });
+        }
+        break;
+      }
+      case "Radius": {
+        const circle = indexMap.get(c.circle);
+        if (circle !== undefined) out.push({ ...c, circle });
+        break;
+      }
+      case "Coincident":
+      case "Distance": {
+        const pointA = remapEntityRef(c.pointA, indexMap);
+        const pointB = remapEntityRef(c.pointB, indexMap);
+        if (pointA && pointB) out.push({ ...c, pointA, pointB });
+        break;
+      }
+      case "Fixed": {
+        const point = remapEntityRef(c.point, indexMap);
+        if (point) out.push({ ...c, point });
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 /** Capture the parts of state that sketch-local undo should restore. */
@@ -209,6 +327,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
   snapTarget: null,
   selectedConstraintIndex: null,
   pendingOperation: null,
+  editingPartId: null,
 
   undoSketch: () => {
     const state = get();
@@ -306,6 +425,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       pendingExit: false,
       history: [],
       future: [],
+      editingPartId: null,
     });
 
     // Dispatch event to trigger camera swing to face the plane. Pass the
@@ -355,6 +475,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       hoveredFace: null,
       selectedFace: null,
       selectedConstraintIndex: null,
+      editingPartId: null,
       // pendingOperation deliberately NOT reset here — operations-as-entry
       // sets it before calling enterSketchMode and we want it preserved
       // through the sketch open. exitSketchMode handles the cleanup.
@@ -375,6 +496,58 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     }
   },
 
+  enterSketchEdit: (partId, plane, origin, segments, pendingOp, constraints = []) => {
+    const clonedSegments = segments.map((seg) =>
+      seg.type === "Line"
+        ? { type: "Line" as const, start: { ...seg.start }, end: { ...seg.end } }
+        : {
+            type: "Arc" as const,
+            start: { ...seg.start },
+            end: { ...seg.end },
+            center: { ...seg.center },
+            ccw: seg.ccw,
+          },
+    );
+    const clonedConstraints = [...constraints];
+    set({
+      active: true,
+      plane,
+      origin: { ...origin },
+      segments: clonedSegments,
+      constraints: clonedConstraints,
+      tool: "select",
+      constraintTool: "none",
+      points: [],
+      selectedSegments: [],
+      solved: true,
+      constraintStatus: computeConstraintStatus(
+        clonedSegments.length > 0,
+        clonedConstraints,
+        true,
+      ),
+      loftMode: false,
+      profiles: [],
+      pendingExit: false,
+      history: [],
+      future: [],
+      faceSelectionMode: false,
+      hoveredFace: null,
+      selectedFace: null,
+      selectedConstraintIndex: null,
+      pendingOperation: { ...pendingOp },
+      editingPartId: partId,
+    });
+
+    if (typeof window !== "undefined") {
+      const { normal } = getSketchPlaneDirections(plane);
+      window.dispatchEvent(
+        new CustomEvent("vcad:face-selected", {
+          detail: { normal, centroid: origin },
+        }),
+      );
+    }
+  },
+
   exitSketchMode: (): SketchExitStatus => {
     const state = get();
     const hasSegments = state.segments.length > 0;
@@ -391,6 +564,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       selectedFace: null,
       selectedConstraintIndex: null,
       pendingOperation: null,
+      editingPartId: null,
     });
     return hasSegments ? "has_segments" : "empty";
   },
@@ -417,7 +591,25 @@ export const useSketchStore = create<SketchStore>((set, get) => {
   },
 
   setTool: (tool) => {
-    set({ tool, points: [] });
+    set({ tool, constraintTool: "none", points: [] });
+  },
+
+  cancelActiveTool: () => {
+    const state = get();
+    if (!state.active) return false;
+    if (
+      state.constraintTool !== "none" ||
+      state.tool !== "select" ||
+      state.points.length > 0
+    ) {
+      set({
+        tool: "select",
+        constraintTool: "none",
+        points: [],
+      });
+      return true;
+    }
+    return false;
   },
 
   addPoint: (point) => {
@@ -497,7 +689,70 @@ export const useSketchStore = create<SketchStore>((set, get) => {
   clearSketch: () => {
     if (get().segments.length === 0) return;
     pushHistory();
-    set({ segments: [], points: [], constraints: [], selectedSegments: [] });
+    set({
+      segments: [],
+      points: [],
+      constraints: [],
+      selectedSegments: [],
+      selectedConstraintIndex: null,
+      solved: true,
+      constraintStatus: "under",
+    });
+  },
+
+  removeSegments: (indices) => {
+    const state = get();
+    const toRemove = new Set(
+      indices.filter((i) => Number.isInteger(i) && i >= 0 && i < state.segments.length),
+    );
+    if (toRemove.size === 0) return;
+
+    pushHistory();
+    const indexMap = new Map<number, number>();
+    const newSegments: SketchSegment2D[] = [];
+    for (let i = 0; i < state.segments.length; i++) {
+      if (!toRemove.has(i)) {
+        indexMap.set(i, newSegments.length);
+        newSegments.push(state.segments[i]!);
+      }
+    }
+
+    const newConstraints = remapConstraintsAfterSegmentRemoval(state.constraints, indexMap);
+    const newSelected: number[] = [];
+    for (const sel of state.selectedSegments) {
+      const mapped = indexMap.get(sel);
+      if (mapped !== undefined && !newSelected.includes(mapped)) {
+        newSelected.push(mapped);
+      }
+    }
+    const nextSolved = newConstraints.length === 0 ? true : state.solved;
+
+    set({
+      segments: newSegments,
+      constraints: newConstraints,
+      selectedSegments: newSelected,
+      selectedConstraintIndex: null,
+      solved: nextSolved,
+      constraintStatus: computeConstraintStatus(
+        newSegments.length > 0,
+        newConstraints,
+        nextSolved,
+      ),
+    });
+  },
+
+  removeSelectedSegments: () => {
+    const { selectedSegments, removeSegments } = get();
+    if (selectedSegments.length === 0) return;
+    removeSegments(selectedSegments);
+  },
+
+  removeConnectedLoop: (segmentIndex) => {
+    const { segments, removeSegments } = get();
+    const loopIndices = findConnectedSegmentIndices(segments, segmentIndex);
+    if (loopIndices.length > 0) {
+      removeSegments(loopIndices);
+    }
   },
 
   addRectangle: (p1, p2) => {
@@ -506,7 +761,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     set((s) => ({ segments: [...s.segments, ...rectSegments] }));
   },
 
-  addCircle: (center, radius, segments = 32) => {
+  addCircle: (center, radius, segments) => {
     const circleSegments = makeCircleSegments(center, radius, segments);
     pushHistory();
     set((s) => ({ segments: [...s.segments, ...circleSegments] }));
@@ -523,6 +778,20 @@ export const useSketchStore = create<SketchStore>((set, get) => {
         ? s.selectedSegments.filter((i) => i !== index)
         : [...s.selectedSegments, index];
       return { selectedSegments: selected };
+    });
+  },
+
+  selectSegments: (indices, additive = false) => {
+    set((s) => {
+      const valid = indices.filter(
+        (i) => Number.isInteger(i) && i >= 0 && i < s.segments.length,
+      );
+      if (!additive) {
+        return { selectedSegments: Array.from(new Set(valid)) };
+      }
+      const merged = new Set(s.selectedSegments);
+      for (const idx of valid) merged.add(idx);
+      return { selectedSegments: Array.from(merged) };
     });
   },
 

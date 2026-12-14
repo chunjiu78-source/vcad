@@ -2,15 +2,25 @@ import { useEffect, useRef } from "react";
 import { useCameraSettingsStore } from "@/stores/camera-settings-store";
 
 /**
+ * Classify an unambiguous single wheel event on first contact so discrete mouse
+ * wheel ticks never wait 5 events (or tumble the viewport as "trackpad" orbit).
+ */
+export function inferImmediateWheelDevice(
+  e: Pick<WheelEvent, "deltaMode" | "deltaX" | "deltaY">,
+): "mouse" | "trackpad" | null {
+  if (e.deltaMode === 1) return "mouse";
+  const absX = Math.abs(e.deltaX);
+  const absY = Math.abs(e.deltaY);
+  if (absX === 0 && absY >= 48) return "mouse";
+  if (absX > 0.5 && absY < 40) return "trackpad";
+  return null;
+}
+
+/**
  * Detect whether the user is using a mouse or trackpad based on wheel event characteristics.
  *
- * Detection heuristics:
- * - deltaMode === 1 (lines) → mouse (discrete scroll wheel)
- * - deltaMode === 0 (pixels) + frequent horizontal deltas → trackpad (smooth scrolling)
- * - deltaMode === 0 + small, smooth deltas → trackpad
- * - deltaMode === 0 + larger, discrete deltas → mouse with smooth scrolling enabled
- *
- * Samples multiple events before making a decision to avoid false positives.
+ * Uses capture phase on `window` because the 3D viewport's wheel handler calls
+ * `stopPropagation()` on the canvas element.
  */
 export function useInputDeviceDetection() {
   const inputDevice = useCameraSettingsStore((s) => s.inputDevice);
@@ -39,13 +49,20 @@ export function useInputDeviceDetection() {
     const handleWheel = (e: WheelEvent) => {
       if (detectionDoneRef.current) return;
 
+      const immediate = inferImmediateWheelDevice(e);
+      if (immediate !== null) {
+        detectionDoneRef.current = true;
+        setDetectedDevice(immediate);
+        return;
+      }
+
       samplesRef.current.push({
         deltaMode: e.deltaMode,
         hasHorizontal: Math.abs(e.deltaX) > 0.5,
         deltaY: Math.abs(e.deltaY),
       });
 
-      // Need 5 samples to make a decision
+      // Need 5 ambiguous samples to make a decision
       if (samplesRef.current.length < 5) return;
 
       detectionDoneRef.current = true;
@@ -79,7 +96,7 @@ export function useInputDeviceDetection() {
       }
     };
 
-    window.addEventListener("wheel", handleWheel, { passive: true });
-    return () => window.removeEventListener("wheel", handleWheel);
+    window.addEventListener("wheel", handleWheel, { passive: true, capture: true });
+    return () => window.removeEventListener("wheel", handleWheel, { capture: true });
   }, [inputDevice, detectedDevice, setDetectedDevice]);
 }

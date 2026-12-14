@@ -118,6 +118,141 @@ function wasmMeshToTriangleMesh(m: WasmMesh): TriangleMesh {
  * document (the TS pass can often still mesh it, and its per-node dispatch
  * localizes the failure).
  */
+/**
+ * Bound `Sweep` nodes whose path is a `Helix` when `path_segments` or
+ * `arc_segments` are unset so both newly created sweeps and legacy saved
+ * documents in IndexedDB avoid generating millions of triangles/faces.
+ */
+/** Center a Sweep's 2D profile around (0, 0) matching Rust `Solid::sweep_*`'s `to_kernel_profile_centered`. */
+function centerSweepSketchSegments(segments: SketchSegment2D[]): SketchSegment2D[] | null {
+  const valid = segments.filter(
+    (s) => Math.hypot(s.end.x - s.start.x, s.end.y - s.start.y) > 1e-9,
+  );
+  if (valid.length === 0) return null;
+
+  let sumX = 0;
+  let sumY = 0;
+  for (const s of valid) {
+    sumX += s.start.x;
+    sumY += s.start.y;
+  }
+  const cx = sumX / valid.length;
+  const cy = sumY / valid.length;
+  if (Math.hypot(cx, cy) <= 1e-9 && valid.length === segments.length) {
+    return null;
+  }
+
+  return valid.map((s) =>
+    s.type === "Arc"
+      ? {
+          type: "Arc",
+          start: { x: s.start.x - cx, y: s.start.y - cy },
+          end: { x: s.end.x - cx, y: s.end.y - cy },
+          center: { x: s.center.x - cx, y: s.center.y - cy },
+          ccw: s.ccw,
+        }
+      : {
+          type: "Line",
+          start: { x: s.start.x - cx, y: s.start.y - cy },
+          end: { x: s.end.x - cx, y: s.end.y - cy },
+        },
+  );
+}
+
+/**
+ * Normalize Sweep nodes right before evaluation (without mutating the stored
+ * document):
+ * 1. Center off-origin `Sketch2D` profiles for `Line` / `Helix` sweeps so the
+ *    Rust `evaluateDocument` evaluator matches `Solid.sweepLine` / `Solid.sweepHelix`
+ *    (used by live sketch preview and TS/DFM evaluation).
+ * 2. Clamp unset `path_segments` and `arc_segments` on Helix sweeps so legacy
+ *    documents avoid generating millions of triangles/faces.
+ */
+export function boundHelixSweepNodes(doc: Document): Document {
+  let clonedNodes: Record<string, Node> | null = null;
+  let nextSyntheticId = 0;
+  for (const key of Object.keys(doc.nodes)) {
+    const num = Number(key);
+    if (Number.isFinite(num) && num >= nextSyntheticId) {
+      nextSyntheticId = num + 1;
+    }
+  }
+  if (nextSyntheticId < 1) nextSyntheticId = 1;
+
+  for (const [id, node] of Object.entries(doc.nodes)) {
+    if (node.op.type !== "Sweep") continue;
+    if (node.op.path.type !== "Helix" && node.op.path.type !== "Line") continue;
+
+    const sketchNode = doc.nodes[String(node.op.sketch)];
+    const segments = sketchNode?.op.type === "Sketch2D" ? sketchNode.op.segments : [];
+
+    let nextOp = node.op;
+    let changed = false;
+
+    if (sketchNode?.op.type === "Sketch2D") {
+      const centeredSegments = centerSweepSketchSegments(segments);
+      if (centeredSegments) {
+        if (!clonedNodes) clonedNodes = { ...doc.nodes };
+        const syntheticSketchId = nextSyntheticId++;
+        clonedNodes[String(syntheticSketchId)] = {
+          ...sketchNode,
+          id: syntheticSketchId,
+          op: {
+            ...sketchNode.op,
+            segments: centeredSegments,
+          },
+        };
+        nextOp = { ...nextOp, sketch: syntheticSketchId };
+        changed = true;
+      }
+    }
+
+    if (
+      nextOp.path.type === "Helix" &&
+      (nextOp.path_segments == null || nextOp.arc_segments == null)
+    ) {
+      const arcCount = segments.filter((s) => s.type === "Arc").length;
+      const lineCount = segments.length - arcCount;
+      const boundedArcSegments =
+        nextOp.arc_segments ??
+        (arcCount === 0
+          ? 1
+          : Math.max(1, Math.min(4, Math.floor((24 - Math.min(18, lineCount)) / arcCount))));
+      const turns =
+        Number.isFinite(nextOp.path.turns) && nextOp.path.turns > 0
+          ? nextOp.path.turns
+          : 1;
+      const boundedPathSegments =
+        nextOp.path_segments ?? Math.min(64, Math.max(24, Math.round(turns * 24)));
+      nextOp = {
+        ...nextOp,
+        path_segments: boundedPathSegments,
+        arc_segments: boundedArcSegments,
+      };
+      changed = true;
+    }
+
+    if (changed) {
+      if (!clonedNodes) clonedNodes = { ...doc.nodes };
+      clonedNodes[id] = {
+        ...node,
+        op: nextOp,
+      };
+    }
+  }
+  return clonedNodes ? { ...doc, nodes: clonedNodes } : doc;
+}
+
+/** Return true if any node in the document evaluates a Helix Sweep (whose BRep faces make pairwise clash booleans prohibitively slow). */
+export function hasHelixSweep(doc: Document): boolean {
+  for (const node of Object.values(doc.nodes)) {
+    if (node.op.type === "Sweep" && node.op.path.type === "Helix") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function evaluateDocument(
   doc: Document,
   kernel: KernelModule,
@@ -134,7 +269,7 @@ export function evaluateDocument(
   // the TS fallback only understand regular CsgOps; parts are a reference
   // layer that lives above eval. Runs after parameter resolution so parts
   // see concrete f64s for any parameter-bound fields in their params map.
-  doc = expandPartInstances(doc, kernel);
+  doc = boundHelixSweepNodes(expandPartInstances(doc, kernel));
 
   if (!kernel.evaluateDocument) {
     throw new Error(
@@ -548,6 +683,7 @@ export function evaluateDocumentTS(
   kernel: KernelModule,
   options: EvaluateOptions = {},
 ): EvaluatedScene {
+  doc = boundHelixSweepNodes(doc);
   const { Solid } = kernel;
   const cache = new Map<NodeId, Solid>();
 

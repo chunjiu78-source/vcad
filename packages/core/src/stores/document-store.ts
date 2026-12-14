@@ -9,6 +9,9 @@ import {
 } from "@vcad/engine";
 import type { DocCommand } from "@vcad/ir";
 import type { FeatureInput } from "./feature-input.js";
+import type { PendingOperation } from "./sketch-store.js";
+import { getPartTransform, sketchWorldToLocal } from "../utils/part-transform.js";
+import { normalizeSegmentsForHelixSweep } from "../sketch-math.js";
 import { mergeSketchConstraints } from "../sketch-constraint-persist.js";
 import type {
   Bindings,
@@ -347,6 +350,15 @@ export interface DocumentState {
     }>,
     options?: { closed?: boolean },
   ) => string | null;
+  /** Update the 2D sketch (and op params) of an existing Extrude/Revolve/Sweep feature in place. */
+  updateFeatureSketch: (
+    partId: string,
+    plane: SketchPlane,
+    origin: Vec3,
+    segments: SketchSegment2D[],
+    op: PendingOperation,
+    opts?: { space?: "world" | "local" },
+  ) => boolean;
   setPartMaterial: (partId: string, materialKey: string) => Promise<void>;
   /** No-op — CRDT undo handles granularity automatically. */
   pushUndoSnapshot: () => void;
@@ -1448,9 +1460,13 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     if (segments.length === 0) return null;
     const engine = get()._crdtEngine!;
 
+    const sweepSegments =
+      path.type === "Helix"
+        ? normalizeSegmentsForHelixSweep(segments, { turns: path.turns })
+        : segments;
     const input: Record<string, unknown> = {
       type: "Sweep",
-      sketch: sketchJson(segments, plane, origin),
+      sketch: sketchJson(sweepSegments, plane, origin),
       path: JSON.stringify(path),
     };
     if (options.twist_angle != null) input.twist_angle = options.twist_angle;
@@ -1459,6 +1475,116 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     const result = applyCommand(engine, { type: "add_feature", feature: input as FeatureInput });
     set(applyApiResult(result));
     return result.createdFeatureId ?? null;
+  },
+
+  updateFeatureSketch: (partId, plane, origin, segments, pendingOp, opts) => {
+    if (segments.length === 0) return false;
+    const state = get();
+    const engine = state._crdtEngine;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    if (!engine || (engine as any).__wbg_ptr === 0) return false;
+
+    const part = state.parts.find((p) => p.id === partId);
+    if (!part) return false;
+
+    const space = opts?.space ?? "world";
+    const partTransform = getPartTransform(state.document, part);
+    const converted =
+      space === "world"
+        ? sketchWorldToLocal(plane, origin, segments, partTransform)
+        : { plane, origin, segments };
+
+    const targetPlane = converted.plane;
+    const targetOrigin = converted.origin;
+    const targetSegments = converted.segments;
+    const { x_dir, normal } = getSketchPlaneDirections(targetPlane);
+    const normalScale =
+      space === "world"
+        ? Math.max(
+            1e-4,
+            Math.hypot(
+              normal.x * partTransform.scale.x,
+              normal.y * partTransform.scale.y,
+              normal.z * partTransform.scale.z,
+            ),
+          )
+        : 1;
+
+    const effectiveSegments =
+      pendingOp.kind === "sweep" && pendingOp.pathType === "helix"
+        ? normalizeSegmentsForHelixSweep(targetSegments, { turns: pendingOp.turns })
+        : targetSegments;
+    const sketch = sketchJson(effectiveSegments, targetPlane, targetOrigin);
+    let feature: Record<string, unknown> | null = null;
+
+    if (isExtrudePart(part) && pendingOp.kind === "extrude") {
+      const sign = pendingOp.flip ? -1 : 1;
+      const depth = Math.max(0.01, Math.abs(pendingOp.depth) / normalScale);
+      feature = {
+        type: "Extrude",
+        sketch,
+        depth,
+        direction: [normal.x * sign, normal.y * sign, normal.z * sign],
+        twist_angle: (pendingOp.twistDeg * Math.PI) / 180,
+        scale_end: pendingOp.scaleEnd,
+      };
+    } else if (isRevolvePart(part) && pendingOp.kind === "revolve") {
+      const axisOrigin = targetOrigin;
+      const axisDir = pendingOp.flip
+        ? { x: -x_dir.x, y: -x_dir.y, z: -x_dir.z }
+        : x_dir;
+      feature = {
+        type: "Revolve",
+        sketch,
+        axis_origin: [axisOrigin.x, axisOrigin.y, axisOrigin.z],
+        axis_dir: [axisDir.x, axisDir.y, axisDir.z],
+        angle_deg: pendingOp.angleDeg,
+      };
+    } else if (isSweepPart(part) && pendingOp.kind === "sweep") {
+      const sweepNode = state.document.nodes[String(part.sweepNodeId)];
+      const existingOp = sweepNode?.op.type === "Sweep" ? sweepNode.op : null;
+      const localHeight = pendingOp.height / normalScale;
+      const path =
+        pendingOp.pathType === "line"
+          ? {
+              type: "Line" as const,
+              start: targetOrigin,
+              end: {
+                x: targetOrigin.x + normal.x * localHeight,
+                y: targetOrigin.y + normal.y * localHeight,
+                z: targetOrigin.z + normal.z * localHeight,
+              },
+            }
+          : {
+              type: "Helix" as const,
+              radius: pendingOp.radius,
+              pitch: localHeight / Math.max(1, pendingOp.turns),
+              height: localHeight,
+              turns: pendingOp.turns,
+            };
+      feature = {
+        type: "Sweep",
+        sketch,
+        path: JSON.stringify(path),
+        ...(existingOp?.twist_angle != null ? { twist_angle: existingOp.twist_angle } : {}),
+        ...(existingOp?.scale_start != null ? { scale_start: existingOp.scale_start } : {}),
+        ...(existingOp?.scale_end != null ? { scale_end: existingOp.scale_end } : {}),
+      };
+    }
+
+    if (!feature) return false;
+    try {
+      const result = applyCommand(engine, {
+        type: "update_feature",
+        id: partId,
+        feature: feature as FeatureInput,
+      });
+      set(applyApiResult(result));
+      return true;
+    } catch (e) {
+      console.error("[document-store] updateFeatureSketch failed:", e);
+      return false;
+    }
   },
 
   addLoft: (profiles, options = {}) => {

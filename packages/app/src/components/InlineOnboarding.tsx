@@ -15,11 +15,13 @@ import { Waveform } from "@phosphor-icons/react/dist/ssr/Waveform";
 import { Star } from "@phosphor-icons/react/dist/ssr/Star";
 import type { Icon } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
-import { useDocumentStore, useChatStore, parseVcadFile } from "@vcad/core";
+import { useDocumentStore, useChatStore, parseVcadFile, t } from "@vcad/core";
+import { useLocaleStore } from "@/stores/locale-store";
 import { useOnboardingStore } from "@/stores/onboarding-store";
 import { examples, exampleToVcadFile } from "@/data/examples";
 import type { Example } from "@/data/examples";
 import { MOLECULE_DEMOS, useMoleculeStore } from "@/stores/molecule-store";
+import { getExampleLabel, getMoleculeLabel } from "@/lib/locales";
 import { analytics } from "@/lib/analytics";
 
 interface InlineOnboardingProps {
@@ -44,6 +46,7 @@ const EXAMPLE_ICONS: Record<string, { Icon: Icon; color: string }> = {
 const HERO_EXAMPLE_IDS = ["bracket", "container", "robot-arm", "vase", "flange", "spring"];
 
 export function InlineOnboarding({ visible }: InlineOnboardingProps) {
+  useLocaleStore((s) => s.locale);
   const [dontShowAgain, setDontShowAgain] = useState(false);
   const dismissWelcomeModal = useOnboardingStore((s) => s.dismissWelcomeModal);
   const hideWelcomeThisSession = useOnboardingStore(
@@ -206,7 +209,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
             vcad<span className="text-brand">.</span>
           </h1>
           <p className="mt-2 text-xs text-text-muted">
-            parametric CAD, free in your browser
+            {t("welcome.subtitle")}
           </p>
         </div>
 
@@ -214,10 +217,10 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
         <div className="px-6 pb-4">
           <div className="mb-2 flex items-baseline justify-between">
             <span className="text-[10px] font-medium uppercase tracking-[0.12em] text-text-muted">
-              Start with an example
+              {t("welcome.start_example")}
             </span>
             <span className="text-[10px] text-text-muted opacity-70">
-              drag any parameter to modify
+              {t("welcome.drag_param")}
             </span>
           </div>
           <div className="grid grid-cols-3 gap-1.5">
@@ -245,7 +248,9 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
                       )}
                     />
                   )}
-                  <span className="text-xs text-text">{example.name}</span>
+                  <span className="text-xs text-text">
+                    {getExampleLabel(example.id, example.name)}
+                  </span>
                 </button>
               );
             })}
@@ -258,7 +263,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
                   onClick={() => handleOpenExample(example)}
                   className="text-[11px] text-text-muted hover:text-text cursor-pointer"
                 >
-                  {example.name}
+                  {getExampleLabel(example.id, example.name)}
                 </button>
               ))}
             </div>
@@ -266,7 +271,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
           {/* Molecular structures — atomic domain demos */}
           <div className="mt-3 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
             <span className="text-[10px] uppercase tracking-wider text-text-muted/70">
-              Molecules
+              {t("welcome.molecules")}
             </span>
             {MOLECULE_DEMOS.map((demo) => (
               <button
@@ -275,7 +280,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
                 title={demo.blurb}
                 className="text-[11px] text-text-muted hover:text-text cursor-pointer"
               >
-                {demo.name}
+                {getMoleculeLabel(demo.id, demo.name)}
               </button>
             ))}
           </div>
@@ -285,7 +290,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
         <div className="relative px-6 py-1">
           <div className="flex items-center gap-3">
             <div className="flex-1 h-px bg-border" />
-            <span className="text-[10px] text-text-muted">or</span>
+            <span className="text-[10px] text-text-muted">{t("welcome.or")}</span>
             <div className="flex-1 h-px bg-border" />
           </div>
         </div>
@@ -321,10 +326,10 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
               />
               <div className="flex flex-col min-w-0">
                 <span className="text-sm font-medium text-text leading-tight">
-                  Build with AI
+                  {t("welcome.build_ai")}
                 </span>
                 <span className="text-[10px] text-text-muted truncate">
-                  describe what you want — the AI has real CAD tools
+                  {t("welcome.build_ai_desc")}
                 </span>
               </div>
             </div>
@@ -338,13 +343,13 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
         <div className="grid grid-cols-2 gap-1.5 px-6 py-3">
           <ActionButton
             icon={Plus}
-            label="Start blank"
-            hint="empty canvas"
+            label={t("welcome.start_blank")}
+            hint={t("welcome.empty_canvas")}
             onClick={handleStartBlank}
           />
           <ActionButton
             icon={FolderOpen}
-            label="Open file"
+            label={t("welcome.open_file")}
             hint=".vcad, .step, .stl"
             onClick={handleOpenFile}
           />
@@ -354,7 +359,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
         <div className="border-t border-border px-5 py-2.5 flex items-center justify-between gap-3 text-[10px] text-text-muted">
           <div className="flex items-center gap-1 min-w-0">
             <span className="opacity-60">
-              your work is saved locally in this browser
+              {t("welcome.local_notice")}
             </span>
           </div>
           <label className="flex shrink-0 items-center gap-1.5 cursor-pointer">
@@ -364,7 +369,7 @@ export function InlineOnboarding({ visible }: InlineOnboardingProps) {
               onChange={(e) => setDontShowAgain(e.target.checked)}
               className="accent-brand w-3 h-3"
             />
-            don't show again
+            {t("welcome.dont_show")}
           </label>
         </div>
       </div>

@@ -18,6 +18,7 @@ import {
   getEdgeEndpoints,
   getVertex,
 } from "@/lib/sub-feature-geometry";
+import { getWorldUnitsPerPixel } from "@/lib/camera-utils";
 
 const SUB_HOVER_OPACITY = 0.4;
 const SUB_SELECTED_OPACITY = 0.85;
@@ -323,13 +324,10 @@ function VertexHighlight({
 
   useFrame(() => {
     if (!meshRef.current || !position) return;
-    const cam = camera as THREE.PerspectiveCamera;
     // Vertex is in kernel space; the parent rotation group applies -90°X,
     // so the camera-distance read uses the rotated (display) position.
     const wp = new THREE.Vector3(position.x, position.z, -position.y);
-    const dist = cam.position.distanceTo(wp);
-    const fovRad = ((cam.fov ?? 50) * Math.PI) / 180;
-    const worldPerPx = (2 * dist * Math.tan(fovRad / 2)) / size.height;
+    const worldPerPx = getWorldUnitsPerPixel(camera, wp, size.height);
     const screenPx = variant === "selected" ? 6 : 5;
     meshRef.current.scale.setScalar(Math.max(1e-4, screenPx * worldPerPx));
   });

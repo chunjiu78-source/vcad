@@ -15,7 +15,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "node ../../scripts/build-changelog.mjs && tsc && cp ../../CHANGELOG.json dist/",
+    "build": "node ../../scripts/build-changelog.mjs && tsc && node -e \"import('node:fs').then(f=>f.copyFileSync('../../CHANGELOG.json','dist/CHANGELOG.json'))\"",
     "test": "vitest run"
   },
   "dependencies": {

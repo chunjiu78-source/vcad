@@ -52,6 +52,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { ContextMenu } from "@/components/ContextMenu";
 import { useDocumentStore, useUiStore, useSketchStore, useParametersStore, isBooleanPart, isPrimitivePart, isSweepPart, isExtrudePart, isRevolvePart, isFilletPart, isChamferPart, isShellPart, isEmbroideryPatternPart, isStitchPart, isPcbBoardPart, t, tFmt } from "@vcad/core";
 import { useLocaleStore } from "@/stores/locale-store";
+import { getSketchOpLabel, getSketchStatusLabel } from "@/lib/locales";
 import { useNotificationStore } from "@/stores/notification-store";
 import { SketchPropertyPanel } from "@/components/SketchPropertyPanel";
 import { useElectronicsStore } from "@/stores/electronics-store";
@@ -66,6 +67,7 @@ import { InlineCubeDimensions, InlineCylinderDimensions, InlineSphereDimensions,
 import { InlinePositionSection, InlineRotationSection } from "./tree/InlineTransform";
 import { InlineMaterial } from "./tree/InlineMaterial";
 import { EmbroideryProperties } from "./embroidery/EmbroideryProperties";
+import { isSketchEditablePart, openSketchEditorForPart } from "@/lib/edit-feature-sketch";
 function SceneTreeRow() {
   const inspectorTarget = useUiStore((s) => s.inspectorTarget);
   const setInspectorTarget = useUiStore((s) => s.setInspectorTarget);
@@ -140,9 +142,14 @@ function SketchTreeSection() {
   const loftMode = useSketchStore((s) => s.loftMode);
   const pendingExit = useSketchStore((s) => s.pendingExit);
   const pendingOperation = useSketchStore((s) => s.pendingOperation);
+  const editingPartId = useSketchStore((s) => s.editingPartId);
   const selectedSegments = useSketchStore((s) => s.selectedSegments);
   const selectedConstraintIndex = useSketchStore((s) => s.selectedConstraintIndex);
   const toggleSegmentSelection = useSketchStore((s) => s.toggleSegmentSelection);
+  const removeSegments = useSketchStore((s) => s.removeSegments);
+  const removeSelectedSegments = useSketchStore((s) => s.removeSelectedSegments);
+  const removeConnectedLoop = useSketchStore((s) => s.removeConnectedLoop);
+  const clearSketch = useSketchStore((s) => s.clearSketch);
   const setSelectedConstraint = useSketchStore((s) => s.setSelectedConstraint);
   const removeConstraint = useSketchStore((s) => s.removeConstraint);
   const requestExit = useSketchStore((s) => s.requestExit);
@@ -157,16 +164,19 @@ function SketchTreeSection() {
   if (!active) return null;
 
   const hasSegments = segments.length > 0;
-  const finishLabel = pendingOperation
-    ? pendingOperation.kind.charAt(0).toUpperCase() + pendingOperation.kind.slice(1)
-    : t("tree.sketch.finish");
+  const finishLabel = editingPartId
+    ? t("tree.sketch.update")
+    : pendingOperation
+      ? getSketchOpLabel(pendingOperation.kind)
+      : t("tree.sketch.finish");
+  const statusLabel = getSketchStatusLabel(constraintStatus);
   const finishEnabled = hasSegments || pendingOperation?.kind === "loft";
 
   return (
     <div className="border border-amber-500/30 bg-amber-500/5 mt-1 mb-2">
       <div className="flex items-center justify-between gap-2 px-2 py-1.5 border-b border-amber-500/20 bg-amber-500/5">
         <span className="text-[10px] font-medium uppercase tracking-wider text-amber-400">
-          {t("tree.sketch.label")}
+          {editingPartId ? t("tree.sketch.editing_label") : t("tree.sketch.label")}
         </span>
         <span
           className={cn(
@@ -177,9 +187,9 @@ function SketchTreeSection() {
             constraintStatus === "under" && "text-yellow-400/70",
             constraintStatus === "pending" && "text-neutral-500",
           )}
-          title={`${constraints.length} constraint${constraints.length === 1 ? "" : "s"} · ${constraintStatus}`}
+          title={`${constraints.length} constraint${constraints.length === 1 ? "" : "s"} · ${statusLabel}`}
         >
-          {constraints.length}c · {constraintStatus}
+          {constraints.length}c · {statusLabel}
         </span>
       </div>
       <div className="flex gap-1 px-2 py-1.5 border-b border-amber-500/20">
@@ -251,30 +261,74 @@ function SketchTreeSection() {
       <SketchPropertyPanel />
 
       <div className="space-y-0.5 pb-1 border-t border-amber-500/20">
-        <button
-          onClick={() => setEntitiesOpen((o) => !o)}
-          className="flex w-full items-center gap-1 px-2 h-6 text-[11px] text-text-muted hover:text-text"
-        >
-          {entitiesOpen ? <CaretDown size={10} /> : <CaretRight size={10} />}
-          <span>{tFmt("tree.sketch.entities", { count: String(segments.length) })}</span>
-        </button>
+        <div className="flex items-center justify-between px-2 h-6">
+          <button
+            onClick={() => setEntitiesOpen((o) => !o)}
+            className="flex items-center gap-1 text-[11px] text-text-muted hover:text-text"
+          >
+            {entitiesOpen ? <CaretDown size={10} /> : <CaretRight size={10} />}
+            <span>{tFmt("tree.sketch.entities", { count: String(segments.length) })}</span>
+          </button>
+          {segments.length > 0 && (
+            <div className="flex items-center gap-1.5 text-[10px]">
+              {selectedSegments.length > 0 && (
+                <button
+                  onClick={removeSelectedSegments}
+                  className="text-amber-300 hover:text-red-400"
+                  title={t("tree.sketch.delete_selected")}
+                  aria-label={t("tree.sketch.delete_selected")}
+                >
+                  {t("tree.sketch.delete_selected")}
+                </button>
+              )}
+              <button
+                onClick={clearSketch}
+                className="text-text-muted hover:text-red-400"
+                title={t("tree.sketch.clear_all")}
+                aria-label={t("tree.sketch.clear_all")}
+              >
+                {t("tree.sketch.clear_all")}
+              </button>
+            </div>
+          )}
+        </div>
         {entitiesOpen &&
           segments.map((seg, i) => (
-            <button
+            <div
               key={i}
-              onClick={() => toggleSegmentSelection(i)}
               className={cn(
-                "flex w-full items-center gap-2 pl-6 pr-2 h-6 text-[11px]",
+                "flex items-center gap-1.5 pl-6 pr-2 h-6 text-[11px]",
                 selectedSegments.includes(i)
                   ? "bg-amber-500/20 text-amber-300"
                   : "text-text-muted hover:bg-hover hover:text-text",
               )}
             >
-              <span className="text-text-muted/60">{seg.type === "Line" ? "—" : "◜"}</span>
-              <span>
-                {seg.type} {i + 1}
-              </span>
-            </button>
+              <button
+                onClick={() => toggleSegmentSelection(i)}
+                className="flex-1 min-w-0 text-left flex items-center gap-2"
+              >
+                <span className="text-text-muted/60">{seg.type === "Line" ? "—" : "◜"}</span>
+                <span className="truncate">
+                  {seg.type} {i + 1}
+                </span>
+              </button>
+              <button
+                onClick={() => removeConnectedLoop(i)}
+                className="text-text-muted hover:text-red-400 shrink-0"
+                title={t("tree.sketch.delete_contour")}
+                aria-label={t("tree.sketch.delete_contour")}
+              >
+                <Trash size={11} />
+              </button>
+              <button
+                onClick={() => removeSegments([i])}
+                className="text-text-muted hover:text-red-400 shrink-0"
+                title={t("tree.sketch.delete_entity")}
+                aria-label={t("tree.sketch.delete_entity")}
+              >
+                ×
+              </button>
+            </div>
           ))}
 
         <button
@@ -354,19 +408,20 @@ const KIND_ICONS: Record<PrimitiveKind, typeof Cube> = {
  * one-line nudge toward ⌘K and the AI chat.
  */
 function FeatureTreeEmptyState() {
+  useLocaleStore((s) => s.locale);
   const addPrimitive = useDocumentStore((s) => s.addPrimitive);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
 
   const tiles: { kind: PrimitiveKind; icon: typeof Cube; label: string }[] = [
-    { kind: "cube", icon: Cube, label: "Box" },
-    { kind: "cylinder", icon: Cylinder, label: "Cylinder" },
-    { kind: "sphere", icon: Globe, label: "Sphere" },
+    { kind: "cube", icon: Cube, label: t("toolbar.tool.box") },
+    { kind: "cylinder", icon: Cylinder, label: t("toolbar.tool.cyl") },
+    { kind: "sphere", icon: Globe, label: t("toolbar.tool.sph") },
   ];
 
   return (
     <div className="px-2 py-3 flex flex-col items-center gap-3 text-center">
       <div className="text-[11px] text-text-muted leading-tight">
-        Your document is empty.<br />Drop in a primitive to get started.
+        {t("tree.empty.title")}<br />{t("tree.empty.subtitle")}
       </div>
       <div className="grid grid-cols-3 gap-1.5 w-full">
         {tiles.map(({ kind, icon: Icon, label }) => (
@@ -374,7 +429,7 @@ function FeatureTreeEmptyState() {
             key={kind}
             onClick={() => addPrimitive(kind)}
             className="flex flex-col items-center justify-center gap-1 aspect-square rounded-md border border-border bg-card hover:bg-hover hover:border-text-muted transition-colors"
-            title={`Add ${label}`}
+            title={tFmt("toolbar.tip.add", { label })}
           >
             <Icon size={20} className="text-text-muted" />
             <span className="text-[10px] text-text">{label}</span>
@@ -385,7 +440,7 @@ function FeatureTreeEmptyState() {
         onClick={() => setCommandPaletteOpen(true)}
         className="text-[10px] text-text-muted hover:text-brand transition-colors"
       >
-        or press <span className="font-mono px-1 bg-hover text-text">⌘K</span> to search or ask AI
+        {t("tree.empty.search_prefix")} <span className="font-mono px-1 bg-hover text-text">⌘K</span> {t("tree.empty.search_suffix")}
       </button>
     </div>
   );
@@ -703,6 +758,21 @@ function TreeNode({
                     e.stopPropagation();
                     select(part.id);
                     useEmbroideryStore.getState().openPanel();
+                  }}
+                >
+                  <PencilSimple size={12} />
+                </Button>
+              </Tooltip>
+            )}
+            {isSketchEditablePart(part) && (
+              <Tooltip content={t("tree.edit_sketch")}>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="h-5 w-5"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openSketchEditorForPart(part);
                   }}
                 >
                   <PencilSimple size={12} />

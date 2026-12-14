@@ -19,6 +19,9 @@ import { useLogStore } from "@/stores/log-store";
 import { useSlicerStore } from "@/stores/slicer-store";
 import { useCamStore } from "@/stores/cam-store";
 import { useNotificationStore } from "@/stores/notification-store";
+import { useLocaleStore } from "@/stores/locale-store";
+import { useCameraSettingsStore } from "@/stores/camera-settings-store";
+import { t } from "@vcad/core";
 import { downloadBlob } from "@/lib/download";
 import { newDocId } from "@/lib/doc-id";
 import { exportDrawingPdf } from "@/lib/drawing-sheet";
@@ -69,6 +72,7 @@ export function useAppCommands({
   onOpen,
   surface,
 }: UseAppCommandsProps): CommandRegistry {
+  const locale = useLocaleStore((s) => s.locale);
   return useMemo(() => {
     const base = createDefaultCommandActions(onDismiss);
 
@@ -98,6 +102,20 @@ export function useAppCommands({
 
     const registry = createCommandRegistry({
       ...base,
+      deleteSelected: () => {
+        const sketch = useSketchStore.getState();
+        if (sketch.active) {
+          if (sketch.selectedSegments.length > 0) {
+            sketch.removeSelectedSegments();
+          } else if (sketch.selectedConstraintIndex !== null) {
+            sketch.removeConstraint(sketch.selectedConstraintIndex);
+            sketch.setSelectedConstraint(null);
+          }
+          onDismiss();
+          return;
+        }
+        base.deleteSelected();
+      },
       // App-specific overrides of core actions
       addPrimitive: (kind) => {
         const partId = useDocumentStore.getState().addPrimitive(kind);
@@ -490,6 +508,17 @@ export function useAppCommands({
         enabled: sketchActiveCheck,
         category: "edit",
       },
+      {
+        id: "toggle-projection",
+        label: t("cmd.toggle_projection.label"),
+        icon: "Cube",
+        keywords: ["orthographic", "perspective", "projection", "camera", "ortho", "正交", "透视", "投影"],
+        action: () => {
+          useCameraSettingsStore.getState().toggleProjectionMode();
+          onDismiss();
+        },
+        category: "view",
+      },
     ];
     registry.push(...sketchCommands);
 
@@ -527,5 +556,5 @@ export function useAppCommands({
         }
       },
     }));
-  }, [onDismiss, onAboutOpen, onSave, onOpen, surface]);
+  }, [onDismiss, onAboutOpen, onSave, onOpen, surface, locale]);
 }

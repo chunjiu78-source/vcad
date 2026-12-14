@@ -6,6 +6,7 @@ import {
   useSimulationStore,
   mergeParametersIntoDocument,
 } from "@vcad/core";
+import { hasHelixSweep } from "@vcad/engine";
 import type { Document } from "@vcad/ir";
 
 /** Snapshot parameters + bindings and merge them onto `doc` so the engine
@@ -54,8 +55,9 @@ export function useEngine() {
         refinementTimeout = setTimeout(() => {
           const refGen = ++evalGeneration;
           const doc = useDocumentStore.getState().document;
+          const skipClash = hasHelixSweep(doc);
           engine
-            .evaluateAsync(docWithParameters(doc), { skipClashDetection: false })
+            .evaluateAsync(docWithParameters(doc), { skipClashDetection: skipClash })
             .then((refinedScene) => {
               if (refGen !== evalGeneration) return;
               useEngineStore.getState().setScene(refinedScene);
@@ -116,8 +118,9 @@ export function useEngine() {
         }
 
         const gen = ++evalGeneration;
+        const skipClash = isTransient || hasHelixSweep(state.document);
         engine
-          .evaluateAsync(docWithParameters(state.document), { skipClashDetection: isTransient })
+          .evaluateAsync(docWithParameters(state.document), { skipClashDetection: skipClash })
           .then((scene) => {
             if (gen !== evalGeneration) return;
             useEngineStore.getState().setScene(scene);
@@ -128,8 +131,8 @@ export function useEngine() {
           });
 
         // If the transient batch just ended, schedule a refinement pass with
-        // full clash detection.
-        if (wasTransient && !isTransient) {
+        // full clash detection (unless a Helix Sweep makes clash prohibitive).
+        if (wasTransient && !isTransient && !hasHelixSweep(state.document)) {
           if (refinementTimeout) {
             clearTimeout(refinementTimeout);
           }
@@ -137,7 +140,7 @@ export function useEngine() {
             const refGen = ++evalGeneration;
             const doc = useDocumentStore.getState().document;
             engine
-              .evaluateAsync(docWithParameters(doc), { skipClashDetection: false })
+              .evaluateAsync(docWithParameters(doc), { skipClashDetection: hasHelixSweep(doc) })
               .then((refinedScene) => {
                 if (refGen !== evalGeneration) return;
                 useEngineStore.getState().setScene(refinedScene);

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useMemo, lazy, Suspense } from "react";
+import { useEffect, useRef, useMemo, useState, lazy, Suspense } from "react";
 import { X } from "@phosphor-icons/react/dist/ssr/X";
 import { CaretLeft } from "@phosphor-icons/react/dist/ssr/CaretLeft";
+import { PencilSimple } from "@phosphor-icons/react/dist/ssr/PencilSimple";
 
 function BackButton() {
   const setSidebarPane = useUiStore((s) => s.setSidebarPane);
@@ -32,6 +33,9 @@ import { identityTransform } from "@vcad/ir";
 import { cn } from "@/lib/utils";
 import { MaterialSelector, InstanceMaterialSelector } from "@/components/materials";
 import { useVolumeCalculation } from "@/hooks/useVolumeCalculation";
+import { openSketchEditorForPart } from "@/lib/edit-feature-sketch";
+import { extractPlanarFaceProfile, pushPullFace } from "@/lib/face-push-pull";
+import { useNotificationStore } from "@/stores/notification-store";
 
 const EmbroideryProperties = lazy(() =>
   import("@/components/embroidery/EmbroideryProperties").then((m) => ({
@@ -342,7 +346,14 @@ function SweepProperties({ part }: { part: SweepPartInfo }) {
       {/* Sketch reference */}
       <div>
         <SectionHeader tooltip="Profile sketch used for sweep">Profile</SectionHeader>
-        <ReadOnlyParam label="" value={`Sketch #${op.sketch}`} tooltip="Sketch reference — editing not yet supported" />
+        <button
+          type="button"
+          onClick={() => openSketchEditorForPart(part)}
+          className="flex w-full items-center justify-center gap-1.5 border border-border bg-hover/40 px-2.5 py-1.5 text-xs font-medium text-text hover:bg-hover transition-colors"
+        >
+          <PencilSimple size={12} />
+          <span>{t("tree.edit_sketch")}</span>
+        </button>
       </div>
 
       {/* Path info */}
@@ -544,6 +555,17 @@ function ExtrudeProperties({ part }: { part: ExtrudePartInfo }) {
   return (
     <div className="space-y-3">
       <div>
+        <button
+          type="button"
+          onClick={() => openSketchEditorForPart(part)}
+          className="flex w-full items-center justify-center gap-1.5 border border-border bg-hover/40 px-2.5 py-1.5 text-xs font-medium text-text hover:bg-hover transition-colors"
+        >
+          <PencilSimple size={12} />
+          <span>{t("tree.edit_sketch")}</span>
+        </button>
+      </div>
+
+      <div>
         <SectionHeader tooltip="Extrusion depth along direction vector">{t("panel.section.depth")}</SectionHeader>
         <ScrubInput
           label="Depth"
@@ -594,6 +616,17 @@ function RevolveProperties({ part }: { part: RevolvePartInfo }) {
 
   return (
     <div className="space-y-3">
+      <div>
+        <button
+          type="button"
+          onClick={() => openSketchEditorForPart(part)}
+          className="flex w-full items-center justify-center gap-1.5 border border-border bg-hover/40 px-2.5 py-1.5 text-xs font-medium text-text hover:bg-hover transition-colors"
+        >
+          <PencilSimple size={12} />
+          <span>{t("tree.edit_sketch")}</span>
+        </button>
+      </div>
+
       <div>
         <SectionHeader tooltip="Angle of revolution (degrees)">{t("panel.section.angle")}</SectionHeader>
         <ScrubInput
@@ -1395,6 +1428,22 @@ function SubFeatureInspector({
     return { kind: "vertex" as const, position: p };
   }, [mesh, item]);
 
+  const [pushPullDist, setPushPullDist] = useState(5);
+  const addToast = useNotificationStore((s) => s.addToast);
+
+  const canPushPull = useMemo(() => {
+    if (!mesh || item.kind !== "face") return false;
+    return extractPlanarFaceProfile(mesh, item.faceIndex) !== null;
+  }, [mesh, item]);
+
+  const applyPushPull = (signedDistance: number) => {
+    if (item.kind !== "face") return;
+    const res = pushPullFace(item.partId, item.faceIndex, signedDistance);
+    if (!res.ok) {
+      addToast(res.reason ?? t("panel.face.push_pull_failed"), "error");
+    }
+  };
+
   return (
     <div className={cn("w-full flex flex-col bg-surface", "h-full")}>
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/40 px-3">
@@ -1418,6 +1467,36 @@ function SubFeatureInspector({
             <Row label="Area" value={`${stats.area.toFixed(2)} mm²`} />
             <Row label="Triangles" value={String(stats.triCount)} />
             <Row label="Face index" value={String(item.faceIndex)} />
+            {canPushPull && (
+              <div className="pt-2 mt-2 border-t border-border/40 space-y-1.5">
+                <SectionHeader tooltip={t("panel.face.push_pull_hint")}>
+                  {t("panel.face.push_pull")}
+                </SectionHeader>
+                <ScrubInput
+                  label={t("panel.face.distance")}
+                  value={pushPullDist}
+                  step={0.5}
+                  onChange={(v) => setPushPullDist(v)}
+                  unit="mm"
+                />
+                <div className="flex gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => applyPushPull(Math.abs(pushPullDist) || 5)}
+                    className="flex-1 border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25 transition-colors"
+                  >
+                    {t("panel.face.pull")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPushPull(-(Math.abs(pushPullDist) || 5))}
+                    className="flex-1 border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25 transition-colors"
+                  >
+                    {t("panel.face.push")}
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         )}
         {stats && stats.kind === "edge" && (

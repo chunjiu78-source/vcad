@@ -3,6 +3,7 @@ import { persist } from "zustand/middleware";
 import {
   type CameraSettings,
   type InputDevice,
+  type ProjectionMode,
   type ZoomBehavior,
   DEFAULT_CAMERA_SETTINGS,
   CONTROL_PRESETS,
@@ -18,6 +19,8 @@ interface CameraSettingsState extends CameraSettings {
   setDetectedDevice: (device: "mouse" | "trackpad") => void;
   setZoomBehavior: (behavior: Partial<ZoomBehavior>) => void;
   setOrbitMomentum: (enabled: boolean) => void;
+  setProjectionMode: (mode: ProjectionMode) => void;
+  toggleProjectionMode: () => void;
   resetToDefaults: () => void;
 }
 
@@ -51,6 +54,19 @@ export const useCameraSettingsStore = create<CameraSettingsState>()(
         set({ orbitMomentum: enabled });
       },
 
+      setProjectionMode: (mode: ProjectionMode) => {
+        set({ projectionMode: mode });
+      },
+
+      toggleProjectionMode: () => {
+        set((state) => ({
+          projectionMode:
+            state.projectionMode === "perspective"
+              ? "orthographic"
+              : "perspective",
+        }));
+      },
+
       resetToDefaults: () => {
         set({
           ...DEFAULT_CAMERA_SETTINGS,
@@ -65,19 +81,26 @@ export const useCameraSettingsStore = create<CameraSettingsState>()(
         inputDevice: state.inputDevice,
         zoomBehavior: state.zoomBehavior,
         orbitMomentum: state.orbitMomentum,
+        projectionMode: state.projectionMode,
       }),
     },
   ),
 );
 
+function getDefaultUndetectedDevice(): "mouse" | "trackpad" {
+  if (typeof navigator === "undefined") return "mouse";
+  const platform = navigator.platform || navigator.userAgent || "";
+  return /mac/i.test(platform) ? "trackpad" : "mouse";
+}
+
 /**
  * Get the effective input device, resolving 'auto' to detected device.
  */
 export function getEffectiveInputDevice(
-  state: CameraSettingsState,
+  state: Pick<CameraSettingsState, "inputDevice" | "detectedDevice">,
 ): "mouse" | "trackpad" {
   if (state.inputDevice === "auto") {
-    return state.detectedDevice ?? "trackpad"; // Default to trackpad if not yet detected
+    return state.detectedDevice ?? getDefaultUndetectedDevice();
   }
   return state.inputDevice;
 }

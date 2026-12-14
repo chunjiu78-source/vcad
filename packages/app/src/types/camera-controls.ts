@@ -5,6 +5,7 @@
 
 export type CameraAction = "orbit" | "pan" | "zoom" | "none";
 export type InputDevice = "mouse" | "trackpad" | "auto";
+export type ProjectionMode = "perspective" | "orthographic";
 
 export interface ModifierKeys {
   shift?: boolean;
@@ -56,6 +57,8 @@ export interface CameraSettings {
   zoomBehavior: ZoomBehavior;
   /** Enable orbit momentum on trackpad */
   orbitMomentum: boolean;
+  /** 3D viewport camera projection */
+  projectionMode: ProjectionMode;
 }
 
 /**
@@ -149,4 +152,5 @@ export const DEFAULT_CAMERA_SETTINGS: CameraSettings = {
   inputDevice: "auto",
   zoomBehavior: DEFAULT_ZOOM_BEHAVIOR,
   orbitMomentum: true,
+  projectionMode: "perspective",
 };

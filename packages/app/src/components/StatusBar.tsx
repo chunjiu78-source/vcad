@@ -5,11 +5,14 @@ import { PencilSimple } from "@phosphor-icons/react/dist/ssr/PencilSimple";
 import { GlobeSimple } from "@phosphor-icons/react/dist/ssr/GlobeSimple";
 import { Check } from "@phosphor-icons/react/dist/ssr/Check";
 import { CrosshairSimple } from "@phosphor-icons/react/dist/ssr/CrosshairSimple";
+import { Cube } from "@phosphor-icons/react/dist/ssr/Cube";
 import * as Popover from "@radix-ui/react-popover";
 import { useDocumentStore, useUiStore, useSketchStore, t, tFmt, type LogLevelName, SELECTION_FILTER_OPTIONS } from "@vcad/core";
-import { useLocaleStore, supportedLocales, type SupportedLocale } from "@/stores/locale-store";
+import { useLocaleStore, type SupportedLocale } from "@/stores/locale-store";
+import { getLocaleLabel, getOrderedLocales, getSketchStatusLabel } from "@/lib/locales";
 import { useDrawingStore } from "@/stores/drawing-store";
 import { useLogStore, getFilteredEntries } from "@/stores/log-store";
+import { useCameraSettingsStore } from "@/stores/camera-settings-store";
 import { FooterChip, FooterChipButton } from "@/components/footer/FooterChip";
 import { CursorCoordChip } from "@/components/footer/CursorCoordChip";
 import { KernelPulseChip } from "@/components/footer/KernelPulseChip";
@@ -19,24 +22,6 @@ import { RaytraceChip } from "@/components/footer/RaytraceChip";
 import { DfmChip } from "@/components/footer/DfmChip";
 import { Tooltip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-
-const LOCALE_LABELS: Record<string, string> = {
-  cs: "Čeština",
-  de: "Deutsch",
-  en: "English",
-  es: "Español",
-  fr: "Français",
-  it: "Italiano",
-  ja: "日本語",
-  ko: "한국어",
-  nl: "Nederlands",
-  pl: "Polski",
-  pt: "Português",
-  ru: "Русский",
-  tr: "Türkçe",
-  zh: "中文",
-  "zh-tw": "繁體中文",
-};
 
 const LEVEL_COLOR: Record<LogLevelName, string> = {
   DEBUG: "text-text-muted",
@@ -157,7 +142,7 @@ export function StatusBar() {
       {sketchActive ? (
         <Tooltip
           side="top"
-          content="Active sketch — plane, cursor, snap, entity / constraint counts, solver state"
+          content={t("status.sketch_tip")}
         >
           <FooterChip
             divider={false}
@@ -165,9 +150,9 @@ export function StatusBar() {
             className="tabular-nums"
           >
             <PencilSimple size={11} className="shrink-0" />
-            <span className="font-medium">SKETCH</span>
+            <span className="font-medium">{t("status.sketch")}</span>
             <span className="text-text-muted">
-              {typeof sketchPlane === "string" ? sketchPlane : "face"}
+              {typeof sketchPlane === "string" ? sketchPlane : t("status.face")}
             </span>
             {sketchCursor && (
               <span className="hidden md:inline text-text-muted">
@@ -175,10 +160,10 @@ export function StatusBar() {
               </span>
             )}
             <span className="hidden lg:inline text-text-muted">
-              snap: {sketchSnap ? "POINT" : gridSnap ? "GRID" : pointSnap ? "PT" : "OFF"}
+              {t("status.snap")}: {sketchSnap ? t("status.snap_point") : gridSnap ? t("status.snap_grid") : pointSnap ? t("status.snap_pt") : t("status.snap_off")}
             </span>
             <span className="text-text-muted">
-              {sketchSegmentCount} ent · {sketchConstraintCount} con
+              {tFmt("status.ent_con", { ent: String(sketchSegmentCount), con: String(sketchConstraintCount) })}
             </span>
             <span
               className={cn(
@@ -190,7 +175,7 @@ export function StatusBar() {
                 sketchStatus === "pending" && "text-neutral-500",
               )}
             >
-              [{sketchStatus}]
+              [{getSketchStatusLabel(sketchStatus)}]
             </span>
           </FooterChip>
         </Tooltip>
@@ -282,11 +267,32 @@ export function StatusBar() {
 
       <SelectionFilterChips />
 
+      <ProjectionChip />
 
       <LocalePicker />
 
       <KernelPulseChip className="hidden md:flex" />
     </div>
+  );
+}
+
+function ProjectionChip() {
+  const projectionMode = useCameraSettingsStore((s) => s.projectionMode);
+  const toggleProjectionMode = useCameraSettingsStore((s) => s.toggleProjectionMode);
+  const isOrtho = projectionMode === "orthographic";
+
+  return (
+    <Tooltip side="top" content={t("status.projection_tip")}>
+      <FooterChipButton
+        onClick={toggleProjectionMode}
+        className={cn("gap-1 px-2", isOrtho && "text-brand")}
+      >
+        <Cube size={11} className="shrink-0" />
+        <span className="uppercase tracking-wide">
+          {isOrtho ? t("status.projection_ortho") : t("status.projection_persp")}
+        </span>
+      </FooterChipButton>
+    </Tooltip>
   );
 }
 
@@ -303,7 +309,7 @@ function SelectionFilterChips() {
   const current = SELECTION_FILTER_OPTIONS.find((o) => o.value === filter) ?? SELECTION_FILTER_OPTIONS[0]!;
   return (
     <Popover.Root>
-      <Tooltip side="top" content="Pick mode — what hover and click target">
+      <Tooltip side="top" content={t("status.pick_mode_tooltip")}>
         <Popover.Trigger asChild>
           <FooterChipButton className="gap-1 px-2">
             <CrosshairSimple size={11} className="shrink-0" />
@@ -326,7 +332,7 @@ function SelectionFilterChips() {
           )}
         >
           <div className="px-2 pt-1 pb-1.5 text-text-muted/60 uppercase tracking-[0.15em] text-[9px]">
-            Pick mode
+            {t("status.pick_mode")}
           </div>
           {SELECTION_FILTER_OPTIONS.map(({ value, label, hint, hotkey }) => {
             const active = filter === value;
@@ -382,15 +388,15 @@ function SelectionFilterChips() {
 function LocalePicker() {
   const locale = useLocaleStore((s) => s.locale);
   const setLoc = useLocaleStore((s) => s.setLocale);
-  const locales = supportedLocales();
+  const locales = getOrderedLocales();
 
   return (
     <Popover.Root>
-      <Tooltip side="top" content="Display language — click to switch">
+      <Tooltip side="top" content={t("status.language_tooltip")}>
         <Popover.Trigger asChild>
           <FooterChipButton className="gap-1 px-2">
             <GlobeSimple size={11} className="shrink-0" />
-            <span className="uppercase tracking-wide">{locale}</span>
+            <span className="tracking-wide">{getLocaleLabel(locale)}</span>
           </FooterChipButton>
         </Popover.Trigger>
       </Tooltip>
@@ -435,7 +441,7 @@ function LocalePicker() {
                   {loc}
                 </span>
                 <span className="flex-1 text-left whitespace-nowrap">
-                  {LOCALE_LABELS[loc] ?? loc}
+                  {getLocaleLabel(loc)}
                 </span>
                 {isActive && (
                   <Check size={11} weight="bold" className="shrink-0 text-brand" />

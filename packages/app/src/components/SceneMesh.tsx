@@ -1,9 +1,10 @@
-import { memo, useEffect, useRef, useMemo, useCallback, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useMemo, useCallback, useState, type RefObject } from "react";
 import * as THREE from "three";
-import { Edges, Html, Outlines } from "@react-three/drei";
+import { Line, Html, Outlines } from "@react-three/drei";
 import { useThree } from "@react-three/fiber";
 import type { TriangleMesh, PartInfo, FaceInfo } from "@vcad/core";
 import { useUiStore, useDocumentStore, useSketchStore, isPcbBoardPart, isStitchPart, isEmbroideryPatternPart } from "@vcad/core";
+import { extractEdgesAsync } from "@/lib/edges-worker-pool";
 import { useElectronicsStore } from "@/stores/electronics-store";
 import { useEmbroideryStore } from "@/stores/embroidery-store";
 import type { ThreeEvent } from "@react-three/fiber";
@@ -29,6 +30,141 @@ const FACE_HIGHLIGHT_COLOR = new THREE.Color(0x00d4ff); // cyan for face selecti
 
 const DEG2RAD = Math.PI / 180;
 const NORMAL_TOLERANCE = 0.01; // Tolerance for grouping triangles by normal
+const PLACEHOLDER_LINE_POINTS: [number, number, number][] = [
+  [0, 0, 0],
+  [1, 0, 0],
+];
+const MAX_FAT_EDGE_SEGMENTS = 40_000;
+const MAX_OUTLINES_TRIS = 120_000;
+
+/**
+ * Lazily extract dihedral feature edges (>15 deg) in the background Web Worker
+ * pool only when wireframe or selection/hover highlights actually need them.
+ */
+export function useExtractedEdges(
+  geoRef: RefObject<THREE.BufferGeometry | null>,
+  geoReady: boolean,
+  enabled: boolean,
+  mesh: TriangleMesh,
+  invalidate: () => void,
+): Float32Array | null {
+  const [cached, setCached] = useState<{
+    mesh: TriangleMesh;
+    positions: Float32Array;
+  } | null>(null);
+
+  const edgePositions = cached && cached.mesh === mesh ? cached.positions : null;
+
+  useEffect(() => {
+    if (!geoReady || !enabled || edgePositions !== null) return;
+    const geo = geoRef.current;
+    if (!geo) return;
+    const posAttr = geo.getAttribute("position");
+    const idxAttr = geo.getIndex();
+    if (!posAttr || !idxAttr) return;
+
+    const controller = new AbortController();
+    extractEdgesAsync(
+      posAttr.array as Float32Array,
+      idxAttr.array as Uint32Array,
+      15,
+      controller.signal,
+    )
+      .then((positions) => {
+        if (controller.signal.aborted) return;
+        setCached({ mesh, positions });
+        invalidate();
+      })
+      .catch(() => {
+        // Fallback already handled inside extractEdgesAsync; ignore aborted/worker races.
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [geoReady, enabled, edgePositions, mesh, geoRef, invalidate]);
+
+  return edgePositions;
+}
+
+/**
+ * Renders pre-extracted feature edges without recomputing `EdgesGeometry` on
+ * the main thread; falls back from fat `Line2` to lightweight `lineSegments`
+ * above `MAX_FAT_EDGE_SEGMENTS` so dense sweeps stay responsive.
+ */
+function ExtractedEdgesOverlay({
+  edgePositions,
+  color,
+  lineWidth = 1,
+  renderOrder,
+}: {
+  edgePositions: Float32Array;
+  color: THREE.Color | string;
+  lineWidth?: number;
+  renderOrder?: number;
+}) {
+  const lineRef = useRef<unknown>(null);
+  const segGeoRef = useRef<THREE.BufferGeometry>(null);
+  const segmentCount = Math.floor(edgePositions.length / 6);
+  const useFatLines = segmentCount > 0 && segmentCount <= MAX_FAT_EDGE_SEGMENTS;
+
+  useLayoutEffect(() => {
+    if (!useFatLines) return;
+    const line = lineRef.current as {
+      geometry?: {
+        setPositions: (p: Float32Array) => void;
+        attributes?: {
+          instanceStart?: { needsUpdate: boolean };
+          instanceEnd?: { needsUpdate: boolean };
+        };
+      };
+      computeLineDistances?: () => void;
+    } | null;
+    if (!line?.geometry) return;
+    line.geometry.setPositions(edgePositions);
+    if (line.geometry.attributes?.instanceStart) {
+      line.geometry.attributes.instanceStart.needsUpdate = true;
+    }
+    if (line.geometry.attributes?.instanceEnd) {
+      line.geometry.attributes.instanceEnd.needsUpdate = true;
+    }
+    line.computeLineDistances?.();
+  }, [edgePositions, useFatLines]);
+
+  useLayoutEffect(() => {
+    if (useFatLines) return;
+    const geo = segGeoRef.current;
+    if (!geo) return;
+    geo.setAttribute("position", new THREE.BufferAttribute(edgePositions, 3));
+    geo.computeBoundingSphere();
+    return () => {
+      geo.dispose();
+    };
+  }, [edgePositions, useFatLines]);
+
+  if (segmentCount === 0) return null;
+
+  if (useFatLines) {
+    return (
+      <Line
+        ref={lineRef as never}
+        segments
+        points={PLACEHOLDER_LINE_POINTS}
+        color={color}
+        lineWidth={lineWidth}
+        renderOrder={renderOrder}
+        raycast={() => null}
+      />
+    );
+  }
+
+  return (
+    <lineSegments renderOrder={renderOrder} raycast={() => null}>
+      <bufferGeometry ref={segGeoRef} />
+      <lineBasicMaterial color={color} />
+    </lineSegments>
+  );
+}
 
 interface PbrMaterialProps {
   color?: THREE.Color;
@@ -357,6 +493,13 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
   const isOrbiting = useUiStore((s) => s.isOrbiting);
   const invalidate = useThree((s) => s.invalidate);
   const materials = useDocumentStore((s) => s.document.materials);
+  const importedEdgePositions = useExtractedEdges(
+    geoRef,
+    geoReady,
+    showWireframe,
+    mesh,
+    invalidate,
+  );
 
   // Resolve material from document, falling back to the preset library.
   const materialDef = useMemo(() => {
@@ -488,7 +631,9 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
         clearcoat={materialDef?.clearcoat}
         clearcoatRoughness={materialDef?.clearcoatRoughness}
       />
-      {showWireframe && geoReady && <Edges threshold={15} color="#666" />}
+      {showWireframe && geoReady && importedEdgePositions && importedEdgePositions.length > 0 && (
+        <ExtractedEdgesOverlay edgePositions={importedEdgePositions} color="#666" />
+      )}
     </mesh>
   );
 }
@@ -669,18 +814,17 @@ export const SceneMesh = memo(function SceneMesh({
     !captureMode &&
     (effectiveSelected || (isHovered && !faceSelectionMode));
 
-  // Smooth bodies (spheres, blends) have no dihedral > 15° — the edge
-  // highlight would draw nothing. Fall back to a screen-space silhouette
-  // outline for those. Recomputed only when the mesh changes.
-  const isSmoothBody = useMemo(() => {
-    if (!geoReady) return false;
-    const geo = geoRef.current;
-    if (!geo) return false;
-    const eg = new THREE.EdgesGeometry(geo, 15);
-    const segments = eg.attributes["position"]?.count ?? 0;
-    eg.dispose();
-    return segments === 0;
-  }, [geoReady, mesh]);
+  // Extract dihedral feature edges once on the worker pool (only when
+  // selection/hover or wireframe is active) and reuse for smooth-body detection.
+  const edgePositions = useExtractedEdges(
+    geoRef,
+    geoReady,
+    showSelectionEdges || showWireframe,
+    mesh,
+    invalidate,
+  );
+  const isSmoothBody = edgePositions !== null && edgePositions.length === 0;
+  const allowOutlines = mesh.indices.length / 3 <= MAX_OUTLINES_TRIS;
 
   useEffect(() => {
     setDraftName(partInfo.name);
@@ -1016,19 +1160,21 @@ export const SceneMesh = memo(function SceneMesh({
           depthWrite={ghosted ? false : undefined}
         />
       )}
-      {showWireframe && geoReady && <Edges threshold={15} color="#666" />}
+      {showWireframe && geoReady && edgePositions && edgePositions.length > 0 && (
+        <ExtractedEdgesOverlay edgePositions={edgePositions} color="#666" />
+      )}
       {/* Selection/hover highlight: brand-orange feature-edge lines (ported
           from the native app). Fat screen-space lines, so the width stays
           visually constant at any zoom. */}
-      {showSelectionEdges && geoReady && !isSmoothBody && (
-        <Edges
-          threshold={15}
+      {showSelectionEdges && geoReady && edgePositions && !isSmoothBody && (
+        <ExtractedEdgesOverlay
+          edgePositions={edgePositions}
           color={effectiveSelected ? SELECTION_EDGE_COLOR : HOVER_EDGE_COLOR}
           lineWidth={effectiveSelected ? 3 : 2}
           renderOrder={1}
         />
       )}
-      {showSelectionEdges && geoReady && isSmoothBody && (
+      {showSelectionEdges && geoReady && isSmoothBody && allowOutlines && (
         <Outlines
           color={effectiveSelected ? SELECTION_EDGE_COLOR : HOVER_EDGE_COLOR}
           thickness={effectiveSelected ? 3 : 2}

@@ -13,7 +13,9 @@ import {
   useUiStore,
   useEngineStore,
   SELECTION_FILTER_OPTIONS,
+  t,
 } from "@vcad/core";
+import { isSketchEditablePart, openSketchEditorForPart } from "@/lib/edit-feature-sketch";
 import type { ReactNode } from "react";
 import { useCallback } from "react";
 
@@ -90,10 +92,15 @@ export function ContextMenu({ children }: { children: ReactNode }) {
   const removePart = useDocumentStore((s) => s.removePart);
   const duplicateParts = useDocumentStore((s) => s.duplicateParts);
   const applyBoolean = useDocumentStore((s) => s.applyBoolean);
+  const parts = useDocumentStore((s) => s.parts);
 
   const hasSelection = selectedPartIds.size > 0;
   const hasTwoSelected = selectedPartIds.size === 2;
   const hasOneSelected = selectedPartIds.size === 1;
+  const singleSelectedPart = hasOneSelected
+    ? parts.find((p) => p.id === Array.from(selectedPartIds)[0]) ?? null
+    : null;
+  const canEditSketch = isSketchEditablePart(singleSelectedPart);
 
   const handleDelete = useCallback(() => {
     const ids = useUiStore.getState().selectedPartIds;
@@ -130,6 +137,14 @@ export function ContextMenu({ children }: { children: ReactNode }) {
             shortcut="Ctrl+D"
             disabled={!hasSelection}
             onClick={handleDuplicate}
+          />
+          <MenuItem
+            icon={PencilSimple}
+            label={t("tree.edit_sketch")}
+            disabled={!canEditSketch}
+            onClick={() => {
+              if (singleSelectedPart) openSketchEditorForPart(singleSelectedPart);
+            }}
           />
           <MenuItem
             icon={PencilSimple}

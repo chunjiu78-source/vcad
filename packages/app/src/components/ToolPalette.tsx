@@ -4,10 +4,9 @@ import { RichTooltip } from "@/components/ui/tooltip";
 import {
   TAB_COLORS,
   TAB_THEMES,
-  TAB_DESCRIPTIONS,
   MOBILE_BREAKPOINT,
 } from "@/components/ui/toolbar-constants";
-import { useDocumentStore, useUiStore, useSketchStore, type ToolbarTab } from "@vcad/core";
+import { useDocumentStore, useUiStore, useSketchStore, t, tFmt, type ToolbarTab } from "@vcad/core";
 import { useDrawingStore } from "@/stores/drawing-store";
 import { useOnboardingStore } from "@/stores/onboarding-store";
 import { cn } from "@/lib/utils";
@@ -222,7 +221,7 @@ export function ToolPalette() {
             <RichTooltip
               key={id}
               title={label}
-              description={TAB_DESCRIPTIONS[id]}
+              description={t(`toolbar.desc.${id}` as const)}
               shortcut={String(index + 1)}
               accent={theme.accent}
               icon={<Icon size={18} className={theme.text} />}
@@ -253,7 +252,7 @@ export function ToolPalette() {
                   </div>
                 ) : undefined
               }
-              tip={isActive ? undefined : `Press ${index + 1} or click to switch`}
+              tip={isActive ? undefined : tFmt("toolbar.switch_tip", { n: String(index + 1) })}
               side="top"
             >
               <button

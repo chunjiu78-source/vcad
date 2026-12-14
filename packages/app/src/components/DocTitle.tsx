@@ -11,9 +11,11 @@ import {
   useParticipantStore,
   AI_PARTICIPANT_ID,
   getSketchPlaneName,
+  t,
 } from "@vcad/core";
 import { useDrawingStore } from "@/stores/drawing-store";
 import { useElectronicsStore } from "@/stores/electronics-store";
+import { useLocaleStore } from "@/stores/locale-store";
 import { Tooltip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { analytics } from "@/lib/analytics";
@@ -32,6 +34,7 @@ import { analytics } from "@/lib/analytics";
  */
 
 export function DocTitle() {
+  useLocaleStore((s) => s.locale);
   const documentName = useDocumentStore((s) => s.documentName);
   const setDocumentName = useDocumentStore((s) => s.setDocumentName);
   const isDirty = useDocumentStore((s) => s.isDirty);
@@ -96,16 +99,16 @@ export function DocTitle() {
     ? {
         dotClass: "text-brand",
         pulse: true,
-        tooltip: "Unsaved changes",
+        tooltip: t("doc.unsaved"),
       }
     : {
         dotClass: "text-text-muted/50",
         pulse: false,
-        tooltip: "Saved",
+        tooltip: t("doc.saved"),
       };
 
-  const nameDisplay = documentName || "Untitled";
   const nameIsDefault = !documentName || documentName === "Untitled";
+  const nameDisplay = nameIsDefault ? t("doc.untitled") : documentName;
 
   return (
     <div
@@ -138,7 +141,7 @@ export function DocTitle() {
           spellCheck={false}
         />
       ) : (
-        <Tooltip content={readOnlyShare ? "Read-only share" : "Click to rename"}>
+        <Tooltip content={readOnlyShare ? t("doc.readonly") : t("doc.click_rename")}>
           <button
             type="button"
             onClick={startEdit}
@@ -157,10 +160,10 @@ export function DocTitle() {
 
       {/* Save state — swapped for a lock in read-only sessions */}
       {readOnlyShare ? (
-        <Tooltip content="Read-only share — fork to edit">
+        <Tooltip content={t("doc.readonly_tip")}>
           <span className="flex items-center gap-1 text-amber-500 text-[10px]">
             <Lock size={10} weight="fill" />
-            <span className="uppercase tracking-wide">read-only</span>
+            <span className="uppercase tracking-wide">{t("doc.readonly_badge")}</span>
           </span>
         </Tooltip>
       ) : (
@@ -186,15 +189,15 @@ export function DocTitle() {
             if (requestSketchExit()) analytics.sketchAbandoned("empty");
           }}
         >
-          Sketch <span className="text-text-muted">on</span>{" "}
+          {t("doc.sketch_on")} <span className="text-text-muted">{t("doc.on_connector")}</span>{" "}
           {getSketchPlaneName(sketchPlane)}
         </ScopeCrumb>
       )}
       {!sketchActive && drawingMode === "2d" && (
-        <ScopeCrumb onExit={() => setDrawingMode("3d")}>Drawing</ScopeCrumb>
+        <ScopeCrumb onExit={() => setDrawingMode("3d")}>{t("doc.drawing")}</ScopeCrumb>
       )}
       {!sketchActive && electronicsActive && (
-        <ScopeCrumb onExit={() => exitElectronics()}>Electronics</ScopeCrumb>
+        <ScopeCrumb onExit={() => exitElectronics()}>{t("doc.electronics")}</ScopeCrumb>
       )}
 
       {/* AI presence — visible while the assistant is actively editing. */}
@@ -213,7 +216,7 @@ export function DocTitle() {
           >
             <Sparkle size={9} weight="fill" className="animate-pulse" />
             <span>{aiParticipant.name}</span>
-            <span className="text-text-muted">editing</span>
+            <span className="text-text-muted">{t("doc.editing")}</span>
           </button>
         </Tooltip>
       )}
@@ -231,7 +234,7 @@ function ScopeCrumb({
   return (
     <>
       <CaretRight size={10} className="text-text-muted/60 shrink-0" />
-      <Tooltip content="Click to exit this mode">
+      <Tooltip content={t("doc.click_exit")}>
         <button
           type="button"
           onClick={onExit}

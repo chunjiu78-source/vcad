@@ -12,6 +12,7 @@ import {
   useUiStore,
   useDocumentStore,
   useEngineStore,
+  useSketchStore,
   useCoreElectronicsStore,
 } from "@vcad/core";
 import { useTheme } from "@/hooks/useTheme";
@@ -27,6 +28,7 @@ import {
   viewportPointerUp,
   viewportWasDrag,
 } from "@/lib/viewport-drag";
+import { selectSketchSegmentsInScreenBox } from "@/lib/sketch-box-select";
 
 const SchematicView = lazy(() =>
   import("./electronics/SchematicView").then((m) => ({
@@ -89,6 +91,17 @@ function BoxSelectHandler({
       // a selection rectangle.
       if (e.pointerType !== "mouse") return;
 
+      // Do not start marquee box-select when pointer is over or dragging a 3D gizmo/handle.
+      const ui = useUiStore.getState();
+      if (ui.isDraggingGizmo || ui.isGizmoHovered) return;
+
+      // In sketch mode, only allow marquee box-select when the Select tool is active
+      // (not while drawing rectangles/lines/circles or picking constraints).
+      const sketch = useSketchStore.getState();
+      if (sketch.active && (sketch.tool !== "select" || sketch.constraintTool !== "none")) {
+        return;
+      }
+
       shiftHeld = e.shiftKey;
       startPoint = { x: e.clientX, y: e.clientY };
       isSelecting = true;
@@ -138,17 +151,34 @@ function BoxSelectHandler({
         return;
       }
 
-      const currentScene = useEngineStore.getState().scene;
-      if (!currentScene) return;
-
-      const partsState = useDocumentStore.getState().parts;
-      const selectedState = useUiStore.getState().selectedPartIds;
-
       const rect = containerEl.getBoundingClientRect();
       const minX = Math.min(startPoint.x, e.clientX) - rect.left;
       const maxX = Math.max(startPoint.x, e.clientX) - rect.left;
       const minY = Math.min(startPoint.y, e.clientY) - rect.top;
       const maxY = Math.max(startPoint.y, e.clientY) - rect.top;
+
+      // Sketch marquee box selection (when sketch Select tool is active)
+      const sketch = useSketchStore.getState();
+      if (sketch.active) {
+        if (sketch.tool === "select" && sketch.constraintTool === "none") {
+          const matched = selectSketchSegmentsInScreenBox(
+            sketch.segments,
+            sketch.plane,
+            sketch.origin,
+            camera,
+            size,
+            { minX, minY, maxX, maxY },
+          );
+          sketch.selectSegments(matched, shiftHeld);
+        }
+        return;
+      }
+
+      const currentScene = useEngineStore.getState().scene;
+      if (!currentScene) return;
+
+      const partsState = useDocumentStore.getState().parts;
+      const selectedState = useUiStore.getState().selectedPartIds;
 
       const selectedIds: string[] = [];
 
@@ -327,12 +357,22 @@ export function Viewport() {
     const onDown = (e: PointerEvent) => viewportPointerDown(e.clientX, e.clientY);
     const onMove = (e: PointerEvent) => viewportPointerMove(e.clientX, e.clientY);
     const onUp = () => viewportPointerUp();
+    const onContainerUp = (e: PointerEvent) => {
+      // Right-click (without dragging camera) cancels the active sketch tool.
+      if (e.button === 2 && !viewportWasDrag()) {
+        const sketch = useSketchStore.getState();
+        if (sketch.active) {
+          sketch.cancelActiveTool();
+        }
+      }
+    };
     const onContextMenu = (e: MouseEvent) => {
       // Suppress the browser context menu over the canvas (long-press on
       // touch, right-click on desktop) so it doesn't interrupt gestures.
       e.preventDefault();
     };
     el.addEventListener("pointerdown", onDown);
+    el.addEventListener("pointerup", onContainerUp);
     // Listen on window so we still see the up even if the pointer leaves
     // the container mid-gesture.
     window.addEventListener("pointermove", onMove);
@@ -341,6 +381,7 @@ export function Viewport() {
     el.addEventListener("contextmenu", onContextMenu);
     return () => {
       el.removeEventListener("pointerdown", onDown);
+      el.removeEventListener("pointerup", onContainerUp);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);

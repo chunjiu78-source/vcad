@@ -1,4 +1,4 @@
-import { useRef, useMemo, useCallback, type ReactNode } from "react";
+import { useRef, useMemo, useCallback, useState, useEffect, type ReactNode } from "react";
 import * as THREE from "three";
 import { useThree, useFrame, ThreeEvent } from "@react-three/fiber";
 import { Line, Html } from "@react-three/drei";
@@ -12,6 +12,7 @@ import {
 import type { Vec2, Vec3, SketchConstraint, SketchSegment2D } from "@vcad/ir";
 import { useTheme } from "@/hooks/useTheme";
 import { viewportWasDrag } from "@/lib/viewport-drag";
+import { getWorldUnitsPerPixel } from "@/lib/camera-utils";
 
 const GRID_SIZE = 10; // mm
 const GRID_EXTENT = 200; // mm from origin
@@ -49,10 +50,7 @@ function ScreenScaledGroup({
     const g = ref.current;
     if (!g) return;
     const p = Array.isArray(position) ? tmpV.current.fromArray(position) : position;
-    const cam = camera as THREE.PerspectiveCamera;
-    const dist = cam.position.distanceTo(p);
-    const fovRad = ((cam.fov ?? 50) * Math.PI) / 180;
-    const worldPerPx = (2 * dist * Math.tan(fovRad / 2)) / size.height;
+    const worldPerPx = getWorldUnitsPerPixel(camera, p, size.height);
     g.scale.setScalar(Math.max(1e-4, screenPx * worldPerPx));
   });
 
@@ -264,6 +262,7 @@ function SketchGrid3D({ origin, xDir, yDir, bounds }: SketchGrid3DProps) {
 interface SketchGeometry3DProps {
   segments: SketchSegment2D[];
   selectedSegments: number[];
+  hoveredSegment?: number | null;
   constraints: SketchConstraint[];
   pendingPoints: Vec2[];
   origin: Vec3;
@@ -275,6 +274,7 @@ interface SketchGeometry3DProps {
 function SketchGeometry3D({
   segments,
   selectedSegments,
+  hoveredSegment = null,
   constraints,
   pendingPoints,
   origin,
@@ -287,6 +287,9 @@ function SketchGeometry3D({
   const segmentLines = useMemo(() => {
     return segments.map((seg, i) => {
       const isSelected = selectedSegments.includes(i);
+      const isHovered = hoveredSegment === i;
+      const color = isSelected ? "#f59e0b" : isHovered ? "#38bdf8" : "#3b82f6";
+      const width = isSelected || isHovered ? 3 : 2;
       const start = sketchToWorld(seg.start, origin, xDir, yDir);
       const end = sketchToWorld(seg.end, origin, xDir, yDir);
 
@@ -297,8 +300,8 @@ function SketchGeometry3D({
             [start.x, start.y, start.z],
             [end.x, end.y, end.z],
           ] as [number, number, number][],
-          color: isSelected ? "#f59e0b" : "#3b82f6",
-          width: isSelected ? 3 : 2,
+          color,
+          width,
           start,
           end,
         };
@@ -335,14 +338,14 @@ function SketchGeometry3D({
         return {
           type: "arc" as const,
           points,
-          color: isSelected ? "#f59e0b" : "#3b82f6",
-          width: isSelected ? 3 : 2,
+          color,
+          width,
           start,
           end,
         };
       }
     });
-  }, [segments, selectedSegments, origin, xDir, yDir]);
+  }, [segments, selectedSegments, hoveredSegment, origin, xDir, yDir]);
 
   // Collect unique vertices for rendering
   const vertices = useMemo(() => {
@@ -729,7 +732,9 @@ function SketchCursor3D({
 
 /** Main 3D sketch plane component */
 export function SketchPlane3D() {
-  const { raycaster } = useThree();
+  const { raycaster, camera, size, gl } = useThree();
+  const rawSketchPosRef = useRef<Vec2 | null>(null);
+  const [hoveredSegment, setHoveredSegment] = useState<number | null>(null);
 
   // Sketch store state
   const active = useSketchStore((s) => s.active);
@@ -750,12 +755,39 @@ export function SketchPlane3D() {
   const toggleSegmentSelection = useSketchStore(
     (s) => s.toggleSegmentSelection,
   );
+  const selectSegments = useSketchStore((s) => s.selectSegments);
+  const clearSelection = useSketchStore((s) => s.clearSelection);
   const setCursorPos = useSketchStore((s) => s.setCursorPos);
 
   const gridSnap = useUiStore((s) => s.gridSnap);
   const pointSnap = useUiStore((s) => s.pointSnap);
 
   const isConstraintMode = constraintTool !== "none";
+  const isSelectMode = tool === "select" && !isConstraintMode;
+
+  useEffect(() => {
+    if (!isSelectMode && !isConstraintMode) {
+      setHoveredSegment(null);
+    }
+  }, [isSelectMode, isConstraintMode]);
+
+  useEffect(() => {
+    const dom = gl.domElement;
+    if (!active) {
+      dom.style.cursor = "";
+      return;
+    }
+    if ((isSelectMode || isConstraintMode) && hoveredSegment !== null) {
+      dom.style.cursor = "pointer";
+    } else if (isSelectMode) {
+      dom.style.cursor = "default";
+    } else {
+      dom.style.cursor = "crosshair";
+    }
+    return () => {
+      dom.style.cursor = "";
+    };
+  }, [active, isSelectMode, isConstraintMode, hoveredSegment, gl]);
 
   // Plane basis (origin + in-plane axes + normal) sourced from the kernel
   // so the web app, the TUI, and the WASM SketchSession all use the same
@@ -864,6 +896,8 @@ export function SketchPlane3D() {
       // Raycast to the plane
       const intersects = raycaster.intersectObject(planeMeshRef.current);
       if (intersects.length === 0) {
+        rawSketchPosRef.current = null;
+        setHoveredSegment(null);
         setCursorPos(null, null, null);
         return;
       }
@@ -881,6 +915,21 @@ export function SketchPlane3D() {
         planeVectors.xDir,
         planeVectors.yDir,
       );
+      rawSketchPosRef.current = sketchPt;
+
+      if (isSelectMode || isConstraintMode) {
+        const worldPerPx = getWorldUnitsPerPixel(
+          camera,
+          intersects[0]!.point,
+          size.height,
+        );
+        const hitTol = Math.max(1.5, Math.min(20, worldPerPx * 8));
+        const hit = hitTestSegments(segments, sketchPt, hitTol);
+        setHoveredSegment((prev) => (prev === hit ? prev : hit));
+      } else if (hoveredSegment !== null) {
+        setHoveredSegment(null);
+      }
+
       const { snapped, target } = snap(sketchPt);
 
       // Convert snapped point back to world coords
@@ -897,37 +946,79 @@ export function SketchPlane3D() {
         target,
       );
     },
-    [planeVectors, raycaster, snap, setCursorPos],
+    [
+      planeVectors,
+      raycaster,
+      camera,
+      size.height,
+      segments,
+      isSelectMode,
+      isConstraintMode,
+      hoveredSegment,
+      snap,
+      setCursorPos,
+    ],
   );
 
   // Handle click on plane
   const handleClick = useCallback(
     (e: ThreeEvent<MouseEvent>) => {
       if (e.button !== 0) return; // Left click only
-      // Ignore the click that follows a camera rotate/pan gesture.
+      // Ignore the click that follows a camera rotate/pan gesture or marquee drag.
       if (viewportWasDrag()) return;
       e.stopPropagation();
 
-      if (!cursorSketchPos) return;
-
-      if (isConstraintMode) {
-        // In constraint mode, select/deselect segments via the kernel
-        // hit-test (shared with the TUI and the WASM session).
-        const idx = hitTestSegments(segments, cursorSketchPos, 2);
-        if (idx !== null) {
-          toggleSegmentSelection(idx);
+      if (isConstraintMode || isSelectMode) {
+        let pickPt = rawSketchPosRef.current ?? cursorSketchPos;
+        if (planeMeshRef.current) {
+          const localPt = planeMeshRef.current.worldToLocal(e.point.clone());
+          pickPt = worldToSketchFast(
+            localPt,
+            planeVectors.origin,
+            planeVectors.xDir,
+            planeVectors.yDir,
+          );
         }
-      } else {
-        // Normal drawing mode
-        addPoint(cursorSketchPos);
+        if (!pickPt) return;
+
+        const worldPerPx = getWorldUnitsPerPixel(camera, e.point, size.height);
+        const hitTol = Math.max(1.5, Math.min(20, worldPerPx * 8));
+        const idx = hitTestSegments(segments, pickPt, hitTol);
+        const additive =
+          e.nativeEvent.shiftKey || e.nativeEvent.ctrlKey || e.nativeEvent.metaKey;
+
+        if (isConstraintMode) {
+          if (idx !== null) {
+            toggleSegmentSelection(idx);
+          }
+          return;
+        }
+
+        if (idx !== null) {
+          if (additive) toggleSegmentSelection(idx);
+          else selectSegments([idx], false);
+        } else if (!additive) {
+          clearSelection();
+        }
+        return;
       }
+
+      if (!cursorSketchPos) return;
+      // Normal drawing mode
+      addPoint(cursorSketchPos);
     },
     [
       cursorSketchPos,
       isConstraintMode,
+      isSelectMode,
+      planeVectors,
+      camera,
+      size.height,
       segments,
       addPoint,
       toggleSegmentSelection,
+      selectSegments,
+      clearSelection,
     ],
   );
 
@@ -944,6 +1035,8 @@ export function SketchPlane3D() {
 
   // Handle pointer leave
   const handlePointerLeave = useCallback(() => {
+    rawSketchPosRef.current = null;
+    setHoveredSegment(null);
     setCursorPos(null, null, null);
   }, [setCursorPos]);
 
@@ -1007,6 +1100,7 @@ export function SketchPlane3D() {
       <SketchGeometry3D
         segments={segments}
         selectedSegments={selectedSegments}
+        hoveredSegment={hoveredSegment}
         constraints={constraints}
         pendingPoints={points}
         origin={planeVectors.origin}
@@ -1014,19 +1108,21 @@ export function SketchPlane3D() {
         yDir={planeVectors.yDir}
       />
 
-      {/* Cursor and preview */}
-      <SketchCursor3D
-        cursorWorldPos={cursorWorldPos}
-        cursorSketchPos={cursorSketchPos}
-        snapTarget={snapTarget}
-        gridSnap={gridSnap}
-        previewLine={previewLine}
-        previewRect={previewRect}
-        previewCircle={previewCircle}
-        origin={planeVectors.origin}
-        xDir={planeVectors.xDir}
-        yDir={planeVectors.yDir}
-      />
+      {/* Cursor and preview (hidden when in idle Select mode) */}
+      {!isSelectMode && !isConstraintMode && (
+        <SketchCursor3D
+          cursorWorldPos={cursorWorldPos}
+          cursorSketchPos={cursorSketchPos}
+          snapTarget={snapTarget}
+          gridSnap={gridSnap}
+          previewLine={previewLine}
+          previewRect={previewRect}
+          previewCircle={previewCircle}
+          origin={planeVectors.origin}
+          xDir={planeVectors.xDir}
+          yDir={planeVectors.yDir}
+        />
+      )}
     </group>
   );
 }

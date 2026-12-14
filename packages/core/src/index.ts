@@ -290,6 +290,18 @@ export type {
   VcadFileLegacy,
 } from "./utils/save-load.js";
 export { computeVolume, computeMass, formatMass, formatVolume } from "./utils/geometry.js";
+export {
+  getPartTransform,
+  rotateVecByEulerXYZ,
+  inverseRotateVecByEulerXYZ,
+  transformPointByPart,
+  inverseTransformPointByPart,
+  transformNormalByPart,
+  inverseTransformNormalByPart,
+  sketchLocalToWorld,
+  sketchWorldToLocal,
+} from "./utils/part-transform.js";
+export type { PartTransform } from "./utils/part-transform.js";
 export { parseStl } from "./utils/import-stl.js";
 
 // Engine lifecycle
@@ -309,9 +321,18 @@ export {
   hitTestSegments,
   buildRectangle,
   buildCircle,
+  computeCircleSegments,
+  normalizeSegmentsForHelixSweep,
   computeSketchBounds,
 } from "./sketch-math.js";
-export type { PlaneBasis, SnapOptions, SnapResult, SketchBounds2D } from "./sketch-math.js";
+export type {
+  PlaneBasis,
+  SnapOptions,
+  SnapResult,
+  SketchBounds2D,
+  CircleSegmentOptions,
+  HelixSweepNormalizeOptions,
+} from "./sketch-math.js";
 
 // Camera framing math (kernel Z-up)
 export {
@@ -378,5 +399,5 @@ export type {
   ChangelogEntry,
   ChangelogCategory,
 } from "./changelog/index.js";
-export { sketchConstraintToDesign, mergeSketchConstraints, referencesSketchNode } from "./sketch-constraint-persist.js";
+export { sketchConstraintToDesign, designConstraintsToSketch, mergeSketchConstraints, referencesSketchNode } from "./sketch-constraint-persist.js";
 export * from "./utils/pcb-layers.js";

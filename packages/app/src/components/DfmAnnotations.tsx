@@ -49,15 +49,15 @@ export function DfmAnnotations() {
   const grouped = useMemo(() => {
     if (!report) return [];
     const issues = report.issues.filter((i) => visibleSeverities.has(i.severity));
-    return groupByAnchor(issues);
-  }, [report, visibleSeverities]);
+    return clusterAndCapBadges(issues, selectedId);
+  }, [report, visibleSeverities, selectedId]);
 
   if (!enabled || grouped.length === 0 || electronicsActive) return null;
 
   return (
     <group>
-      {grouped.map((group, idx) => {
-        const lead = group[0];
+      {grouped.map((entry) => {
+        const lead = entry.issues[0];
         if (!lead) return null;
         // Account for vcad's Z-up → Three.js Y-up wrap (-90° X rotation
         // applied by the renderer wrapper).
@@ -66,10 +66,10 @@ export function DfmAnnotations() {
           lead.anchor[1]!,
           lead.anchor[2]!,
         ];
-        const isSelected = group.some((i) => i.id === selectedId);
+        const isSelected = entry.issues.some((i) => i.id === selectedId);
         return (
           <Html
-            key={`dfm-${idx}`}
+            key={entry.key}
             position={position}
             center
             // Lift the selected group so its popover paints above sibling
@@ -81,7 +81,7 @@ export function DfmAnnotations() {
             style={{ pointerEvents: "none" }}
           >
             <DfmBadge
-              issues={group}
+              issues={entry.issues}
               selected={isSelected}
               onSelect={(id) => selectIssue(id === selectedId ? null : id)}
             />
@@ -207,17 +207,54 @@ function highestSeverity(issues: DfmIssue[]): DfmSeverity {
   return "info";
 }
 
-function groupByAnchor(issues: DfmIssue[]): DfmIssue[][] {
+const MAX_DFM_ANNOTATIONS = 24;
+const FINE_QUANT_MM = 0.5;
+const COARSE_QUANT_MM = 12;
+
+interface DfmCluster {
+  key: string;
+  issues: DfmIssue[];
+}
+
+function severityRank(s: DfmSeverity): number {
+  return s === "error" ? 3 : s === "warning" ? 2 : 1;
+}
+
+function groupByQuantStep(issues: DfmIssue[], stepMm: number): DfmCluster[] {
   const buckets = new Map<string, DfmIssue[]>();
+  const q = (v: number) => Math.round(v / stepMm);
   for (const i of issues) {
-    const key = `${q(i.anchor[0])}|${q(i.anchor[1])}|${q(i.anchor[2])}`;
+    const key = `${q(i.anchor[0]!)}|${q(i.anchor[1]!)}|${q(i.anchor[2]!)}`;
     const arr = buckets.get(key);
     if (arr) arr.push(i);
     else buckets.set(key, [i]);
   }
-  return Array.from(buckets.values());
+  return Array.from(buckets.entries()).map(([key, items]) => ({ key, issues: items }));
 }
 
-function q(v: number): number {
-  return Math.round(v * 2);
+/**
+ * Spatial-cluster and cap `<Html>` portals so curved/helical BRep parts
+ * emitting hundreds of issues do not mount hundreds of separate React roots
+ * inside `<Canvas>` (which stalls frames and causes React portal unmount races).
+ */
+export function clusterAndCapBadges(
+  issues: DfmIssue[],
+  selectedId: string | null = null,
+): DfmCluster[] {
+  let clusters = groupByQuantStep(issues, FINE_QUANT_MM);
+  if (clusters.length > MAX_DFM_ANNOTATIONS) {
+    clusters = groupByQuantStep(issues, COARSE_QUANT_MM);
+  }
+  if (clusters.length <= MAX_DFM_ANNOTATIONS) return clusters;
+
+  clusters.sort((a, b) => {
+    const aSel = selectedId ? a.issues.some((i) => i.id === selectedId) : false;
+    const bSel = selectedId ? b.issues.some((i) => i.id === selectedId) : false;
+    if (aSel !== bSel) return aSel ? -1 : 1;
+    const rankDiff =
+      severityRank(highestSeverity(b.issues)) - severityRank(highestSeverity(a.issues));
+    if (rankDiff !== 0) return rankDiff;
+    return b.issues.length - a.issues.length;
+  });
+  return clusters.slice(0, MAX_DFM_ANNOTATIONS);
 }

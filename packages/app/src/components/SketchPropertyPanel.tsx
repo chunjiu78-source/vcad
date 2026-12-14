@@ -13,11 +13,14 @@ import {
   getSketchPlaneDirections,
   formatDirection,
   negateDirection,
+  t,
+  tFmt,
   type PendingOperation,
   type SketchStore,
 } from "@vcad/core";
 import type { SketchSegment2D, SketchConstraint } from "@vcad/ir";
 import { useNotificationStore } from "@/stores/notification-store";
+import { useLocaleStore } from "@/stores/locale-store";
 import { analytics } from "@/lib/analytics";
 
 /* -------------------------------------------------------------------------- */
@@ -56,7 +59,7 @@ function StatusPill({ tone, children }: { tone: "info" | "warn" | "ok" | "err"; 
 function FlipCheckbox({
   checked,
   onChange,
-  label = "Flip",
+  label,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
@@ -70,7 +73,7 @@ function FlipCheckbox({
         onChange={(e) => onChange(e.target.checked)}
         className="accent-brand h-3 w-3"
       />
-      {label}
+      {label ?? t("sketch.param.flip")}
     </label>
   );
 }
@@ -85,7 +88,7 @@ function ExtrudeParams({ op }: { op: Extract<PendingOperation, { kind: "extrude"
     <div className="space-y-1.5">
       <ScrubInput
         label="D"
-        tooltip="Depth (mm)"
+        tooltip={t("sketch.param.depth_tip")}
         value={op.depth}
         min={0.1}
         step={0.5}
@@ -95,12 +98,12 @@ function ExtrudeParams({ op }: { op: Extract<PendingOperation, { kind: "extrude"
       <div className="flex items-center justify-between gap-2 pl-5">
         <FlipCheckbox checked={op.flip} onChange={(v) => updateOperation({ flip: v } as Partial<PendingOperation>)} />
         <span className="text-[10px] text-text-muted">
-          dir <span className="font-mono text-brand">{displayDir}</span>
+          {t("sketch.param.dir")} <span className="font-mono text-brand">{displayDir}</span>
         </span>
       </div>
       <ScrubInput
         label="T"
-        tooltip="Twist angle along extrusion (°)"
+        tooltip={t("sketch.param.twist_tip")}
         value={op.twistDeg}
         step={5}
         onChange={(v) => updateOperation({ twistDeg: v } as Partial<PendingOperation>)}
@@ -108,7 +111,7 @@ function ExtrudeParams({ op }: { op: Extract<PendingOperation, { kind: "extrude"
       />
       <ScrubInput
         label="S"
-        tooltip="Scale at end of extrusion (1.0 = no taper)"
+        tooltip={t("sketch.param.scale_tip")}
         value={op.scaleEnd}
         min={0.1}
         step={0.1}
@@ -124,7 +127,7 @@ function RevolveParams({ op }: { op: Extract<PendingOperation, { kind: "revolve"
     <div className="space-y-1.5">
       <ScrubInput
         label="A"
-        tooltip="Sweep angle (°)"
+        tooltip={t("sketch.param.angle_tip")}
         value={op.angleDeg}
         step={5}
         onChange={(v) => updateOperation({ angleDeg: v } as Partial<PendingOperation>)}
@@ -132,7 +135,7 @@ function RevolveParams({ op }: { op: Extract<PendingOperation, { kind: "revolve"
       />
       <div className="pl-5">
         <FlipCheckbox
-          label="Flip axis"
+          label={t("sketch.param.flip_axis")}
           checked={op.flip}
           onChange={(v) => updateOperation({ flip: v } as Partial<PendingOperation>)}
         />
@@ -152,17 +155,17 @@ function SweepParams({ op }: { op: Extract<PendingOperation, { kind: "sweep" }> 
             type="button"
             onClick={() => updateOperation({ pathType: kind } as Partial<PendingOperation>)}
             className={cn(
-              "flex-1 px-2 py-0.5 text-[11px] capitalize",
+              "flex-1 px-2 py-0.5 text-[11px]",
               op.pathType === kind ? "bg-brand text-white" : "bg-hover/40 text-text hover:bg-hover/60",
             )}
           >
-            {kind}
+            {kind === "line" ? t("sketch.param.path_line") : t("sketch.param.path_helix")}
           </button>
         ))}
       </div>
       <ScrubInput
         label="H"
-        tooltip="Path height (mm)"
+        tooltip={t("sketch.param.height_tip")}
         value={op.height}
         min={0.1}
         step={0.5}
@@ -173,7 +176,7 @@ function SweepParams({ op }: { op: Extract<PendingOperation, { kind: "sweep" }> 
         <>
           <ScrubInput
             label="R"
-            tooltip="Helix radius (mm)"
+            tooltip={t("sketch.param.radius_tip")}
             value={op.radius}
             min={0.1}
             step={0.5}
@@ -182,7 +185,7 @@ function SweepParams({ op }: { op: Extract<PendingOperation, { kind: "sweep" }> 
           />
           <ScrubInput
             label="N"
-            tooltip="Helix turns"
+            tooltip={t("sketch.param.turns_tip")}
             value={op.turns}
             min={0.25}
             step={0.25}
@@ -209,9 +212,9 @@ function LoftParams({
 
   return (
     <div className="space-y-2">
-      <SectionHeader>Loft</SectionHeader>
+      <SectionHeader>{t("sketch.loft.title")}</SectionHeader>
       <div className="text-xs text-text-muted">
-        Profile {profileCount + (hasSegments ? 1 : 0)} of N
+        {tFmt("sketch.loft.profile_of", { n: String(profileCount + (hasSegments ? 1 : 0)) })}
       </div>
       <Button
         variant="default"
@@ -221,7 +224,7 @@ function LoftParams({
         disabled={!hasSegments}
       >
         <Plus size={14} className="mr-1" />
-        Save profile & add next
+        {t("sketch.loft.save_next")}
       </Button>
       <label className="flex items-center gap-2 cursor-pointer text-xs text-text-muted">
         <input
@@ -230,7 +233,7 @@ function LoftParams({
           onChange={(e) => updateOperation({ closed: e.target.checked } as Partial<PendingOperation>)}
           className="accent-brand"
         />
-        Closed loft
+        {t("sketch.loft.closed")}
       </label>
     </div>
   );
@@ -270,11 +273,12 @@ function OperationSection({
 /*  Tool / entity / constraint context                                        */
 /* -------------------------------------------------------------------------- */
 
-const TOOL_HELP: Record<SketchStore["tool"], { label: string; hint: string }> = {
-  line: { label: "Line", hint: "Click to place points. Each consecutive pair forms a line segment." },
-  rectangle: { label: "Rectangle", hint: "Click two corners to draw an axis-aligned rectangle." },
-  circle: { label: "Circle", hint: "Click center, then a point on the edge to set radius." },
-};
+function getToolHelp(tool: SketchStore["tool"]): { label: string; hint: string } {
+  if (tool === "select") return { label: t("sketch.tool.select"), hint: t("sketch.tool.select_hint") };
+  if (tool === "line") return { label: t("sketch.tool.line"), hint: t("sketch.tool.line_hint") };
+  if (tool === "rectangle") return { label: t("sketch.tool.rectangle"), hint: t("sketch.tool.rectangle_hint") };
+  return { label: t("sketch.tool.circle"), hint: t("sketch.tool.circle_hint") };
+}
 
 function ToolSection({
   tool,
@@ -304,16 +308,16 @@ function ToolSection({
       <div className="flex items-center justify-between gap-2 text-[11px]">
         <span className="capitalize text-text">{constraintTool}</span>
         <StatusPill tone={ready ? "ok" : "warn"}>
-          {have}/{need} selected
+          {tFmt("sketch.selected_count", { have: String(have), need: String(need) })}
         </StatusPill>
       </div>
     );
   }
 
-  const help = TOOL_HELP[tool];
+  const help = getToolHelp(tool);
   return (
     <div className="text-[11px] text-text-muted">
-      <span className="text-text">{help.label}</span> — {help.hint.toLowerCase().replace(/\.$/, "")}
+      <span className="text-text">{help.label}</span> — {help.hint}
     </div>
   );
 }
@@ -322,10 +326,14 @@ function EntitySection({
   segment,
   index,
   onClear,
+  onDelete,
+  onDeleteLoop,
 }: {
   segment: SketchSegment2D;
   index: number;
   onClear: () => void;
+  onDelete: () => void;
+  onDeleteLoop: () => void;
 }) {
   const length = useMemo(() => {
     if (segment.type === "Line") {
@@ -353,14 +361,35 @@ function EntitySection({
           {length.toFixed(1)}mm
         </span>
       </span>
-      <button
-        type="button"
-        onClick={onClear}
-        className="text-text-muted hover:text-text text-[10px]"
-        aria-label="Clear selection"
-      >
-        clear
-      </button>
+      <div className="flex items-center gap-2 text-[10px]">
+        <button
+          type="button"
+          onClick={onDelete}
+          className="text-text-muted hover:text-red-400 flex items-center gap-1"
+          title={t("tree.sketch.delete_entity")}
+          aria-label={t("tree.sketch.delete_entity")}
+        >
+          <Trash size={10} />
+          {t("sketch.delete")}
+        </button>
+        <button
+          type="button"
+          onClick={onDeleteLoop}
+          className="text-text-muted hover:text-red-400"
+          title={t("tree.sketch.delete_contour")}
+          aria-label={t("tree.sketch.delete_contour")}
+        >
+          {t("sketch.delete_contour")}
+        </button>
+        <button
+          type="button"
+          onClick={onClear}
+          className="text-text-muted hover:text-text"
+          aria-label={t("sketch.clear")}
+        >
+          {t("sketch.clear")}
+        </button>
+      </div>
     </div>
   );
 }
@@ -378,14 +407,14 @@ function ConstraintSection({
     <div className="space-y-1">
       <div className="flex items-center justify-between text-[11px]">
         <span className="text-text">{constraint.type} {index + 1}</span>
-        <Tooltip content="Delete constraint" side="top">
+        <Tooltip content={t("tree.sketch.delete_constraint")} side="top">
           <button
             type="button"
             onClick={() => onRemove(index)}
             className="text-text-muted hover:text-red-400 flex items-center gap-1"
           >
             <Trash size={10} />
-            delete
+            {t("sketch.delete")}
           </button>
         </Tooltip>
       </div>
@@ -401,6 +430,7 @@ function ConstraintSection({
 /* -------------------------------------------------------------------------- */
 
 export function SketchPropertyPanel() {
+  useLocaleStore((s) => s.locale);
   const active = useSketchStore((s) => s.active);
   const tool = useSketchStore((s) => s.tool);
   const constraintTool = useSketchStore((s) => s.constraintTool);
@@ -409,12 +439,16 @@ export function SketchPropertyPanel() {
   const selectedSegments = useSketchStore((s) => s.selectedSegments);
   const selectedConstraintIndex = useSketchStore((s) => s.selectedConstraintIndex);
   const pendingOperation = useSketchStore((s) => s.pendingOperation);
+  const editingPartId = useSketchStore((s) => s.editingPartId);
   const profiles = useSketchStore((s) => s.profiles);
   const plane = useSketchStore((s) => s.plane);
   const origin = useSketchStore((s) => s.origin);
   const loftMode = useSketchStore((s) => s.loftMode);
 
   const clearSelection = useSketchStore((s) => s.clearSelection);
+  const removeSegments = useSketchStore((s) => s.removeSegments);
+  const removeSelectedSegments = useSketchStore((s) => s.removeSelectedSegments);
+  const removeConnectedLoop = useSketchStore((s) => s.removeConnectedLoop);
   const removeConstraint = useSketchStore((s) => s.removeConstraint);
   const setSelectedConstraint = useSketchStore((s) => s.setSelectedConstraint);
   const exitSketchMode = useSketchStore((s) => s.exitSketchMode);
@@ -428,6 +462,7 @@ export function SketchPropertyPanel() {
   const addRevolve = useDocumentStore((s) => s.addRevolve);
   const addSweep = useDocumentStore((s) => s.addSweep);
   const addLoft = useDocumentStore((s) => s.addLoft);
+  const updateFeatureSketch = useDocumentStore((s) => s.updateFeatureSketch);
   const select = useUiStore((s) => s.select);
   const setPreviewMesh = useEngineStore((s) => s.setPreviewMesh);
   const addToast = useNotificationStore((s) => s.addToast);
@@ -482,7 +517,26 @@ export function SketchPropertyPanel() {
       }
 
       try {
-        if (pendingOperation.kind === "extrude") {
+        if (editingPartId) {
+          const ok = updateFeatureSketch(
+            editingPartId,
+            plane,
+            origin,
+            segments,
+            pendingOperation,
+          );
+          if (ok) {
+            select(editingPartId);
+            useDocumentStore
+              .getState()
+              .persistSketchConstraints(editingPartId, constraints);
+            analytics.sketchCompleted(constraints.length);
+            addToast(t("sketch.updated_feature"), "success");
+          } else {
+            addToast(t("sketch.update_failed"), "error");
+            return;
+          }
+        } else if (pendingOperation.kind === "extrude") {
           const { normal } = getSketchPlaneDirections(plane);
           const depth = pendingOperation.flip ? -pendingOperation.depth : pendingOperation.depth;
           const direction = {
@@ -589,15 +643,18 @@ export function SketchPropertyPanel() {
   }, [
     active,
     pendingOperation,
+    editingPartId,
     hasSegments,
     plane,
     origin,
     segments,
+    constraints,
     constraints.length,
     addExtrude,
     addRevolve,
     addSweep,
     addLoft,
+    updateFeatureSketch,
     exitLoftMode,
     select,
     addToast,
@@ -633,7 +690,35 @@ export function SketchPropertyPanel() {
           segment={selectedSegment}
           index={selectedSegments[0]!}
           onClear={clearSelection}
+          onDelete={() => removeSegments([selectedSegments[0]!])}
+          onDeleteLoop={() => removeConnectedLoop(selectedSegments[0]!)}
         />
+      ) : selectedSegments.length > 1 && constraintTool === "none" ? (
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <span className="text-text">
+            {tFmt("sketch.selected_multi", { count: String(selectedSegments.length) })}
+          </span>
+          <div className="flex items-center gap-2 text-[10px]">
+            <button
+              type="button"
+              onClick={removeSelectedSegments}
+              className="text-text-muted hover:text-red-400 flex items-center gap-1"
+              title={t("tree.sketch.delete_selected")}
+              aria-label={t("tree.sketch.delete_selected")}
+            >
+              <Trash size={10} />
+              {t("sketch.delete")}
+            </button>
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="text-text-muted hover:text-text"
+              aria-label={t("sketch.clear")}
+            >
+              {t("sketch.clear")}
+            </button>
+          </div>
+        </div>
       ) : (
         <ToolSection
           tool={tool}

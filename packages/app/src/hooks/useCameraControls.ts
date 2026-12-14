@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { useEngineStore, useUiStore, useDocumentStore } from "@vcad/core";
+import { syncOrthoZoomToDistance } from "@/lib/camera-utils";
 
 export function useCameraControls() {
   const camera = useThree((s) => s.camera);
@@ -55,6 +56,7 @@ export function useCameraControls() {
         .normalize();
 
       camera.position.copy(center).addScaledVector(dir, dist);
+      syncOrthoZoomToDistance(camera, dist);
       if (controls && "target" in controls && controls.target) {
         controls.target.copy(center);
       }
@@ -124,6 +126,7 @@ export function useCameraControls() {
       // Isometric: equal angles from all axes
       const offset = dist / Math.sqrt(3);
       camera.position.set(center.x + offset, center.y + offset, center.z + offset);
+      syncOrthoZoomToDistance(camera, dist);
       if (controls && "target" in controls && controls.target) {
         controls.target.copy(center);
       }
@@ -165,6 +168,7 @@ export function useCameraControls() {
       dir.normalize();
 
       camera.position.copy(displayCenter).addScaledVector(dir, dist);
+      syncOrthoZoomToDistance(camera, dist);
       if (controls && "target" in controls && controls.target) {
         controls.target.copy(displayCenter);
       }
@@ -184,6 +188,7 @@ export function useCameraControls() {
 
       // Top: looking down -Z
       camera.position.set(center.x, center.y, center.z + dist);
+      syncOrthoZoomToDistance(camera, dist);
       if (controls && "target" in controls && controls.target) {
         controls.target.copy(center);
       }
@@ -203,6 +208,7 @@ export function useCameraControls() {
 
       // Front: looking down -Y
       camera.position.set(center.x, center.y - dist, center.z);
+      syncOrthoZoomToDistance(camera, dist);
       if (controls && "target" in controls && controls.target) {
         controls.target.copy(center);
       }
@@ -222,6 +228,7 @@ export function useCameraControls() {
 
       // Right: looking down -X
       camera.position.set(center.x + dist, center.y, center.z);
+      syncOrthoZoomToDistance(camera, dist);
       if (controls && "target" in controls && controls.target) {
         controls.target.copy(center);
       }

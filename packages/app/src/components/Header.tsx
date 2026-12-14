@@ -8,9 +8,13 @@ import { Export } from "@phosphor-icons/react/dist/ssr/Export";
 import { MagnifyingGlass } from "@phosphor-icons/react/dist/ssr/MagnifyingGlass";
 import { Bell } from "@phosphor-icons/react/dist/ssr/Bell";
 import { Megaphone } from "@phosphor-icons/react/dist/ssr/Megaphone";
+import { GlobeSimple } from "@phosphor-icons/react/dist/ssr/GlobeSimple";
+import { Check } from "@phosphor-icons/react/dist/ssr/Check";
+import { Cube } from "@phosphor-icons/react/dist/ssr/Cube";
 import { DocTitle } from "@/components/DocTitle";
 import { Tooltip } from "@/components/ui/tooltip";
 import * as Menubar from "@radix-ui/react-menubar";
+import * as Popover from "@radix-ui/react-popover";
 import {
   useDocumentStore,
   useUiStore,
@@ -20,6 +24,7 @@ import {
   exportStepBlob,
   CATEGORY_ICON_COLORS,
   t,
+  tFmt,
   runJob,
   type Command,
 } from "@vcad/core";
@@ -35,6 +40,9 @@ import { useDfmStore } from "@/stores/dfm-store";
 import { useAppCommands } from "@/hooks/useAppCommands";
 import { COMMAND_ICONS } from "@/lib/command-icons";
 import { xrStore, useXRPresenting, useXRSupportStore } from "@/stores/xr-store";
+import { useLocaleStore, type SupportedLocale } from "@/stores/locale-store";
+import { useCameraSettingsStore } from "@/stores/camera-settings-store";
+import { getLocaleLabel, getOrderedLocales, getExampleLabel } from "@/lib/locales";
 
 // Lazy so the prefs dialog (and its wasm-backed keybinding hook) doesn't
 // bloat the Header bundle until the user opens it.
@@ -245,7 +253,7 @@ function ManufacturabilityMenuItem() {
       iconClassName="text-amber-400"
       onSelect={() => toggleDrawer()}
     >
-      {drawerOpen ? "Hide manufacturability" : "Manufacturability…"}
+      {drawerOpen ? t("menu.tools.hide_manufacturability") : t("menu.tools.manufacturability")}
     </MenuItem>
   );
 }
@@ -335,7 +343,7 @@ function XRMenuItems() {
         icon={Goggles}
         onSelect={() => xrStore.getState().session?.end()}
       >
-        Exit XR
+        {t("menu.view.exit_xr")}
       </MenuItem>
     );
   }
@@ -343,16 +351,161 @@ function XRMenuItems() {
   return (
     <>
       <MenuItem icon={Goggles} disabled={!vr} onSelect={() => xrStore.enterVR()}>
-        Enter VR
+        {t("menu.view.enter_vr")}
       </MenuItem>
       <MenuItem icon={Goggles} disabled={!ar} onSelect={() => xrStore.enterAR()}>
-        Enter AR
+        {t("menu.view.enter_ar")}
       </MenuItem>
     </>
   );
 }
 
+/** Projection mode submenu inside View menu. */
+function ProjectionSubmenu() {
+  const projectionMode = useCameraSettingsStore((s) => s.projectionMode);
+  const setProjectionMode = useCameraSettingsStore((s) => s.setProjectionMode);
+
+  const hint =
+    projectionMode === "orthographic"
+      ? t("menu.view.projection.orthographic")
+      : t("menu.view.projection.perspective");
+
+  return (
+    <Submenu
+      label={t("menu.view.projection")}
+      icon={Cube}
+      iconClassName={projectionMode === "orthographic" ? "text-brand" : "text-text-muted"}
+      hint={hint}
+    >
+      <MenuItem onSelect={() => setProjectionMode("perspective")}>
+        <span className="flex items-center justify-between gap-3">
+          <span className={projectionMode === "perspective" ? "text-brand font-medium" : "text-text"}>
+            {t("menu.view.projection.perspective")}
+          </span>
+          {projectionMode === "perspective" && <Check size={11} weight="bold" className="text-brand shrink-0" />}
+        </span>
+      </MenuItem>
+      <MenuItem onSelect={() => setProjectionMode("orthographic")}>
+        <span className="flex items-center justify-between gap-3">
+          <span className={projectionMode === "orthographic" ? "text-brand font-medium" : "text-text"}>
+            {t("menu.view.projection.orthographic")}
+          </span>
+          {projectionMode === "orthographic" && <Check size={11} weight="bold" className="text-brand shrink-0" />}
+        </span>
+      </MenuItem>
+    </Submenu>
+  );
+}
+
+/** Language submenu inside View menu. */
+function LanguageSubmenu() {
+  const locale = useLocaleStore((s) => s.locale);
+  const setLocale = useLocaleStore((s) => s.setLocale);
+  const locales = getOrderedLocales();
+
+  return (
+    <Submenu
+      label={t("menu.view.language")}
+      icon={GlobeSimple}
+      iconClassName="text-sky-400"
+      hint={getLocaleLabel(locale)}
+      contentClassName="min-w-[180px] max-h-[60vh] overflow-y-auto"
+    >
+      {locales.map((loc) => {
+        const active = loc === locale;
+        return (
+          <MenuItem key={loc} onSelect={() => setLocale(loc as SupportedLocale)}>
+            <span className="flex items-center justify-between gap-3">
+              <span className={active ? "text-brand font-medium" : "text-text"}>
+                {getLocaleLabel(loc)}
+              </span>
+              {active && <Check size={11} weight="bold" className="text-brand shrink-0" />}
+            </span>
+          </MenuItem>
+        );
+      })}
+    </Submenu>
+  );
+}
+
+/** Top-right header language switcher button + popover. */
+function HeaderLanguageButton() {
+  const [open, setOpen] = useState(false);
+  const locale = useLocaleStore((s) => s.locale);
+  const setLocale = useLocaleStore((s) => s.setLocale);
+  const locales = getOrderedLocales();
+
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Tooltip content={t("header.language_tooltip")} side="bottom">
+        <Popover.Trigger asChild>
+          <button
+            type="button"
+            aria-label={t("header.language_tooltip")}
+            className={cn(
+              "relative shrink-0 flex items-center gap-1 h-6 px-1.5 rounded-sm",
+              "text-[11px] text-text-muted hover:text-text hover:bg-hover transition-colors",
+            )}
+          >
+            <GlobeSimple size={13} className="shrink-0" />
+            <span className="hidden sm:inline whitespace-nowrap">
+              {getLocaleLabel(locale)}
+            </span>
+          </button>
+        </Popover.Trigger>
+      </Tooltip>
+      <Popover.Portal>
+        <Popover.Content
+          side="bottom"
+          align="end"
+          sideOffset={4}
+          collisionPadding={8}
+          className={cn(
+            "z-50 w-[190px] max-h-[65vh] overflow-y-auto",
+            "rounded-lg border border-border/80 bg-surface/95 backdrop-blur-md p-1 shadow-lg",
+            "text-[12px]",
+          )}
+        >
+          <div className="px-2 pt-1 pb-1 text-text-muted/70 uppercase tracking-[0.12em] text-[10px]">
+            {t("status.language")}
+          </div>
+          {locales.map((loc) => {
+            const isActive = loc === locale;
+            return (
+              <button
+                key={loc}
+                type="button"
+                onClick={() => {
+                  setLocale(loc as SupportedLocale);
+                  setOpen(false);
+                }}
+                className={cn(
+                  "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left transition-colors",
+                  isActive
+                    ? "bg-brand/15 text-text"
+                    : "text-text-muted hover:bg-hover hover:text-text",
+                )}
+              >
+                <span className="flex-1 whitespace-nowrap">
+                  {getLocaleLabel(loc)}
+                </span>
+                <span className="text-[10px] font-mono uppercase text-text-muted/60">
+                  {loc}
+                </span>
+                {isActive && (
+                  <Check size={12} weight="bold" className="shrink-0 text-brand" />
+                )}
+              </button>
+            );
+          })}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
 export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }: HeaderProps) {
+  useLocaleStore((s) => s.locale);
   const [inputPrefsOpen, setInputPrefsOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [menuValue, setMenuValue] = useState("");
@@ -467,11 +620,11 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
         <div
           className="flex items-center pr-2 pl-1"
         >
-          <Tooltip content="About vcad" side="bottom">
+          <Tooltip content={t("header.about")} side="bottom">
             <button
               type="button"
               onClick={onAboutOpen}
-              aria-label="About vcad"
+              aria-label={t("header.about")}
               className="font-mono text-[13px] font-semibold text-text hover:text-brand transition-colors cursor-default outline-none"
             >
               vcad<span className="text-brand">.</span>
@@ -527,7 +680,7 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
                       key={ex.id}
                       onSelect={() => handleLoadExampleEntry(ex)}
                     >
-                      {ex.name}
+                      {getExampleLabel(ex.id, ex.name)}
                     </MenuItem>
                   ))}
                 </Submenu>
@@ -583,6 +736,7 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
                 <CommandMenuItem id="camera-front" commands={commands} />
                 <CommandMenuItem id="camera-right" commands={commands} />
                 <CommandMenuItem id="camera-fit" commands={commands} />
+                <ProjectionSubmenu />
                 <MenuSeparator />
                 <CommandMenuItem id="toggle-wireframe" commands={commands} />
                 <CommandMenuItem id="toggle-grid-snap" commands={commands} />
@@ -597,6 +751,7 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
                 <XRMenuItems />
                 <MenuSeparator />
                 <CommandMenuItem id="cycle-theme" commands={commands} />
+                <LanguageSubmenu />
               </Menubar.Content>
             </Menubar.Portal>
           </Menubar.Menu>
@@ -662,13 +817,13 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
           className="flex-1"
         />
 
-        {/* Right cluster: search · changelog bell · auth. Search drops below
-            sm; bell drops below md. Auth/user always present. */}
-        <Tooltip content="Search or ask AI… (⌘K)" side="bottom">
+        {/* Right cluster: language · search · changelog bell · feedback. */}
+        <HeaderLanguageButton />
+        <Tooltip content={t("header.search")} side="bottom">
           <button
             type="button"
             onClick={handleCommandPalette}
-            aria-label="Search or ask AI"
+            aria-label={t("header.search")}
             className={cn(
               "relative shrink-0 hidden sm:flex items-center justify-center w-7 h-6",
               "text-text-muted hover:text-text hover:bg-hover",
@@ -680,8 +835,8 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
         <Tooltip
           content={
             unreadChangelog > 0
-              ? `What's new — ${unreadChangelog} unread`
-              : "What's new"
+              ? tFmt("header.whats_new_unread", { count: String(unreadChangelog) })
+              : t("header.whats_new")
           }
           side="bottom"
         >
@@ -690,8 +845,8 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
             onClick={openChangelogPanel}
             aria-label={
               unreadChangelog > 0
-                ? `What's new — ${unreadChangelog} unread`
-                : "What's new"
+                ? tFmt("header.whats_new_unread", { count: String(unreadChangelog) })
+                : t("header.whats_new")
             }
             className={cn(
               "relative shrink-0 hidden md:flex items-center justify-center w-7 h-6",
@@ -707,11 +862,11 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
             )}
           </button>
         </Tooltip>
-        <Tooltip content="Send feedback" side="bottom">
+        <Tooltip content={t("header.feedback")} side="bottom">
           <button
             type="button"
             onClick={() => setFeedbackOpen(true)}
-            aria-label="Send feedback"
+            aria-label={t("header.feedback")}
             className={cn(
               "relative flex items-center justify-center w-7 h-6",
               "text-text-muted hover:text-text hover:bg-hover",

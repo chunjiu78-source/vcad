@@ -129,19 +129,32 @@ export interface RunDfmOptions {
 }
 
 /**
- * Run DFM checks over every part in the document. The returned report
- * flattens issues across parts; per-part grouping ships in a follow-up.
+ * Run DFM checks over every part in the document using an explicit WASM module.
+ * Shared by the main-thread fallback (`runDfm`) and the off-thread `eval-worker`.
  */
-export async function runDfm(
+export function runDfmWithKernel(
   doc: Document,
+  wasm: unknown,
   opts: RunDfmOptions,
-): Promise<DfmReport> {
+): DfmReport {
+  if (doc.roots.length === 0) {
+    return {
+      process: opts.process,
+      rule_pack_name: "",
+      rule_pack_version: "1",
+      issues: [],
+      cost_estimate: null,
+      rule_results: [],
+    };
+  }
+
   // `evaluateDocumentTS` keeps the wasm Solid handles attached to each
   // part — we route DFM through `Solid.runDfm` directly so the kernel
   // doesn't have to serialize the BRep through the WASM boundary.
-  const wasm = await getKernelWasm();
+  // Pairwise clash booleans are unrelated to per-part DFM checks and
+  // can freeze the thread for tens of seconds on Sweep/complex BReps.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const scene = evaluateDocumentTS(doc, wasm as any);
+  const scene = evaluateDocumentTS(doc, wasm as any, { skipClashDetection: true });
   let pack = opts.rulePack ?? "";
   if (!pack && opts.ruleset) {
     pack = (wasm as unknown as DfmKernelBindings).get_default_dfm_pack(opts.ruleset);
@@ -155,19 +168,34 @@ export async function runDfm(
   // evaluator) — so the i-th part attributes its faces to the i-th
   // root NodeId. v1 coarse provenance: one NodeId per part.
   const visibleRoots = doc.roots.filter((entry) => entry.visible !== false);
-  for (let i = 0; i < scene.parts.length; i++) {
-    const part = scene.parts[i];
-    if (!part) continue;
-    const rootNodeId = visibleRoots[i]?.root ?? 0;
-    const solid = (part as unknown as { solid?: DfmSolidHandle }).solid;
-    if (!solid || typeof solid.runDfm !== "function") continue;
-    const reportJson = solid.runDfm(opts.process, pack, BigInt(rootNodeId));
-    if (!reportJson) continue;
-    const report = JSON.parse(reportJson) as DfmReport;
-    packName = packName || report.rule_pack_name;
-    packVersion = report.rule_pack_version || packVersion;
-    allIssues.push(...report.issues);
-    if (report.rule_results) ruleResults.push(...report.rule_results);
+  const freed = new Set<object>();
+  try {
+    for (let i = 0; i < scene.parts.length; i++) {
+      const part = scene.parts[i];
+      if (!part) continue;
+      const rootNodeId = visibleRoots[i]?.root ?? 0;
+      const solid = (part as unknown as { solid?: DfmSolidHandle }).solid;
+      if (!solid || typeof solid.runDfm !== "function") continue;
+      const reportJson = solid.runDfm(opts.process, pack, BigInt(rootNodeId));
+      if (!reportJson) continue;
+      const report = JSON.parse(reportJson) as DfmReport;
+      packName = packName || report.rule_pack_name;
+      packVersion = report.rule_pack_version || packVersion;
+      allIssues.push(...report.issues);
+      if (report.rule_results) ruleResults.push(...report.rule_results);
+    }
+  } finally {
+    for (const part of scene.parts) {
+      const solid = (part as unknown as { solid?: DfmSolidHandle & { free?: () => void } }).solid;
+      if (solid && typeof solid.free === "function" && !freed.has(solid)) {
+        freed.add(solid);
+        try {
+          solid.free();
+        } catch {
+          // ignore double-free on shared subtree solids
+        }
+      }
+    }
   }
   return {
     process: opts.process,
@@ -177,6 +205,18 @@ export async function runDfm(
     cost_estimate: null,
     rule_results: ruleResults,
   };
+}
+
+/**
+ * Run DFM checks over every part in the document. The returned report
+ * flattens issues across parts; per-part grouping ships in a follow-up.
+ */
+export async function runDfm(
+  doc: Document,
+  opts: RunDfmOptions,
+): Promise<DfmReport> {
+  const wasm = await getKernelWasm();
+  return runDfmWithKernel(doc, wasm, opts);
 }
 
 /**

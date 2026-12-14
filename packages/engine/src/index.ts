@@ -2,9 +2,12 @@ import type { Document, Vec3, SketchSegment2D, NodeId } from "@vcad/ir";
 import {
   evaluateDocument,
   evaluateDocumentTS,
+  boundHelixSweepNodes,
+  hasHelixSweep,
   convertSegment,
   type EvaluateOptions,
 } from "./evaluate.js";
+import { runDfm, type RunDfmOptions, type DfmReport } from "./dfm.js";
 import type { EvaluatedScene, TriangleMesh } from "./mesh.js";
 import type { Solid, WasmAnnotationLayer } from "@vcad/kernel-wasm";
 import { SolidCache } from "./solid-cache.js";
@@ -63,6 +66,7 @@ export {
 
 export {
   runDfm,
+  runDfmWithKernel,
   estimateCost,
   getDefaultDfmPack,
 } from "./dfm.js";
@@ -142,7 +146,7 @@ export function createEngineWorker(): Worker {
 }
 export { MeshCache } from "./mesh-cache.js";
 export { DependencyGraph } from "./dependency-graph.js";
-export type { EvaluateOptions } from "./evaluate.js";
+export { hasHelixSweep, boundHelixSweepNodes, type EvaluateOptions } from "./evaluate.js";
 // The authoritative TS-side Transform3D application (extrinsic X→Y→Z euler,
 // matrix Rz·Ry·Rx) — exported so renderers can regression-test against it.
 export { transformMesh } from "./evaluate.js";
@@ -1714,7 +1718,12 @@ export class Engine {
     }
 
     // Check scene cache first
-    const cacheKey = this.sceneCacheKey(doc, options);
+    const boundedDoc = boundHelixSweepNodes(doc);
+    const effectiveOptions =
+      options.skipClashDetection || !hasHelixSweep(boundedDoc)
+        ? options
+        : { ...options, skipClashDetection: true };
+    const cacheKey = this.sceneCacheKey(boundedDoc, effectiveOptions);
     const cached = this.sceneCache.get(cacheKey);
     if (cached) return cached;
 
@@ -1728,7 +1737,7 @@ export class Engine {
 
       if (this.worker) {
         try {
-          const scene = await this.evaluateInWorker(doc, options);
+          const scene = await this.evaluateInWorker(boundedDoc, effectiveOptions);
           this.cacheScene(cacheKey, scene);
           return scene;
         } catch (e) {
@@ -1738,9 +1747,67 @@ export class Engine {
     }
 
     // Fallback: synchronous on main thread
-    const scene = evaluateDocument(doc, this.kernel, options);
+    const scene = evaluateDocument(boundedDoc, this.kernel, effectiveOptions);
     this.cacheScene(cacheKey, scene);
     return scene;
+  }
+
+  /**
+   * Run DFM analysis off the main thread in the eval worker (falling back to
+   * main-thread `runDfm` when the worker is unavailable).
+   */
+  async runDfm(doc: Document, opts: RunDfmOptions): Promise<DfmReport> {
+    if (doc.roots.length === 0) {
+      return {
+        process: opts.process,
+        rule_pack_name: "",
+        rule_pack_version: "1",
+        issues: [],
+        cost_estimate: null,
+        rule_results: [],
+      };
+    }
+
+    if (this.worker && this.workerReady) {
+      try {
+        await this.workerReady;
+      } catch {
+        // Worker init failed — fall through to sync
+      }
+
+      if (this.worker) {
+        try {
+          return await this.runDfmInWorker(doc, opts);
+        } catch (e) {
+          console.warn("[ENGINE] Worker DFM failed, falling back to sync:", e);
+        }
+      }
+    }
+
+    return runDfm(doc, opts);
+  }
+
+  private runDfmInWorker(doc: Document, opts: RunDfmOptions): Promise<DfmReport> {
+    const worker = this.worker!;
+    const id = Math.random().toString(36).slice(2);
+    return new Promise<DfmReport>((resolve, reject) => {
+      const onMessage = (e: MessageEvent) => {
+        if (e.data.id !== id) return;
+        worker.removeEventListener("message", onMessage);
+        if (e.data.type === "dfm_result") {
+          resolve(e.data.report as DfmReport);
+        } else if (e.data.type === "error") {
+          reject(new Error(e.data.message));
+        }
+      };
+      worker.addEventListener("message", onMessage);
+      worker.postMessage({
+        type: "run_dfm",
+        id,
+        docJson: JSON.stringify(doc),
+        opts,
+      });
+    });
   }
 
   /**
@@ -3173,12 +3240,15 @@ export class Engine {
 
       const dirArray = new Float64Array([direction.x, direction.y, direction.z]);
       const solid = this.kernel.Solid.extrude(JSON.stringify(profile), dirArray);
-      const meshData = solid.getMesh();
-
-      return {
-        positions: new Float32Array(meshData.positions),
-        indices: new Uint32Array(meshData.indices),
-      };
+      try {
+        const meshData = solid.getMesh();
+        return {
+          positions: new Float32Array(meshData.positions),
+          indices: new Uint32Array(meshData.indices),
+        };
+      } finally {
+        (solid as { free?: () => void }).free?.();
+      }
     } catch (e) {
       // Log the error instead of silently swallowing it. A panic inside
       // `Solid.extrude` poisons the wasm borrow tracking and the very next
@@ -3213,12 +3283,15 @@ export class Engine {
       const axisOriginArray = new Float64Array([axisOrigin.x, axisOrigin.y, axisOrigin.z]);
       const axisDirArray = new Float64Array([axisDir.x, axisDir.y, axisDir.z]);
       const solid = this.kernel.Solid.revolve(JSON.stringify(profile), axisOriginArray, axisDirArray, angleDeg);
-      const meshData = solid.getMesh();
-
-      return {
-        positions: new Float32Array(meshData.positions),
-        indices: new Uint32Array(meshData.indices),
-      };
+      try {
+        const meshData = solid.getMesh();
+        return {
+          positions: new Float32Array(meshData.positions),
+          indices: new Uint32Array(meshData.indices),
+        };
+      } finally {
+        (solid as { free?: () => void }).free?.();
+      }
     } catch (e) {
       // See evaluateExtrudePreview — silent catches here poison wasm
       // borrows and break the next mutation.
@@ -3243,6 +3316,25 @@ export class Engine {
       | { type: "Helix"; radius: number; pitch: number; height: number; turns: number },
   ): TriangleMesh | null {
     if (segments.length === 0) return null;
+    // Incomplete line draw (< 3 line segments and no arcs) can never form a valid closed sweep loop.
+    if (segments.length < 3 && !segments.some((s) => s.type === "Arc")) return null;
+    if (path.type === "Line") {
+      const dx = path.end.x - path.start.x;
+      const dy = path.end.y - path.start.y;
+      const dz = path.end.z - path.start.z;
+      if (Math.hypot(dx, dy, dz) < 1e-4) return null;
+    } else if (
+      !Number.isFinite(path.radius) ||
+      path.radius <= 0 ||
+      !Number.isFinite(path.height) ||
+      path.height <= 0 ||
+      !Number.isFinite(path.turns) ||
+      path.turns <= 0 ||
+      !Number.isFinite(path.pitch) ||
+      path.pitch <= 0
+    ) {
+      return null;
+    }
 
     try {
       const profile = {
@@ -3253,26 +3345,47 @@ export class Engine {
       };
 
       const profileJson = JSON.stringify(profile);
-      const solid =
-        path.type === "Line"
-          ? this.kernel.Solid.sweepLine(
-              profileJson,
-              new Float64Array([path.start.x, path.start.y, path.start.z]),
-              new Float64Array([path.end.x, path.end.y, path.end.z]),
-            )
-          : this.kernel.Solid.sweepHelix(
-              profileJson,
-              path.radius,
-              path.pitch,
-              path.height,
-              path.turns,
-            );
-      const meshData = solid.getMesh();
+      let solid;
+      if (path.type === "Line") {
+        solid = this.kernel.Solid.sweepLine(
+          profileJson,
+          new Float64Array([path.start.x, path.start.y, path.start.z]),
+          new Float64Array([path.end.x, path.end.y, path.end.z]),
+        );
+      } else {
+        // Bound preview tessellation so multi-arc circles + multi-turn helices stay
+        // interactive (< ~350ms) instead of creating 24k+ BRep bilinear surfaces.
+        const arcCount = segments.filter((s) => s.type === "Arc").length;
+        const lineCount = segments.length - arcCount;
+        const arcSegments =
+          arcCount === 0
+            ? 1
+            : Math.max(1, Math.min(4, Math.floor((32 - Math.min(24, lineCount)) / arcCount)));
+        const pathSegments = Math.min(48, Math.max(16, Math.round(path.turns * 16)));
+        solid = this.kernel.Solid.sweepHelix(
+          profileJson,
+          path.radius,
+          path.pitch,
+          path.height,
+          path.turns,
+          null,
+          null,
+          null,
+          pathSegments,
+          arcSegments,
+          null,
+        );
+      }
 
-      return {
-        positions: new Float32Array(meshData.positions),
-        indices: new Uint32Array(meshData.indices),
-      };
+      try {
+        const meshData = solid.getMesh();
+        return {
+          positions: new Float32Array(meshData.positions),
+          indices: new Uint32Array(meshData.indices),
+        };
+      } finally {
+        (solid as { free?: () => void }).free?.();
+      }
     } catch (e) {
       // See evaluateExtrudePreview — silent catches here poison wasm borrows.
       console.warn("[engine] evaluateSweepPreview failed:", e);
@@ -3319,12 +3432,15 @@ export class Engine {
       }));
 
       const solid = this.kernel.Solid.loft(JSON.stringify(profileObjs), closed ?? false);
-      const meshData = solid.getMesh();
-
-      return {
-        positions: new Float32Array(meshData.positions),
-        indices: new Uint32Array(meshData.indices),
-      };
+      try {
+        const meshData = solid.getMesh();
+        return {
+          positions: new Float32Array(meshData.positions),
+          indices: new Uint32Array(meshData.indices),
+        };
+      } finally {
+        (solid as { free?: () => void }).free?.();
+      }
     } catch (e) {
       // See evaluateExtrudePreview — silent catches here poison wasm borrows.
       console.warn("[engine] evaluateLoftPreview failed:", e);

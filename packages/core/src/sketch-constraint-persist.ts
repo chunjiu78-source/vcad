@@ -12,6 +12,7 @@ import type {
   EntityRef,
   NodeId,
   SketchConstraint,
+  SketchSegment2D,
 } from "@vcad/ir";
 
 function pointAnchor(node: NodeId, ref: EntityRef): Anchor | null {
@@ -141,4 +142,112 @@ export function mergeSketchConstraints(
     }
   }
   return [...kept, ...translated];
+}
+
+function anchorToEntityRef(
+  anchor: Anchor,
+  segments: SketchSegment2D[],
+): EntityRef | null {
+  if (anchor.kind !== "sketchPoint") return null;
+  const seg = segments[anchor.segment];
+  const isArc = seg?.type === "Arc";
+  if (anchor.point === "center") {
+    return { type: "Center", index: anchor.segment };
+  }
+  if (anchor.point === "start") {
+    return { type: isArc ? "ArcStart" : "LineStart", index: anchor.segment };
+  }
+  if (anchor.point === "end") {
+    return { type: isArc ? "ArcEnd" : "LineEnd", index: anchor.segment };
+  }
+  return null;
+}
+
+/**
+ * Reconstruct session-level `SketchConstraint`s for `node` from persisted
+ * document `DesignConstraint`s so re-editing a feature sketch keeps its constraints.
+ */
+export function designConstraintsToSketch(
+  constraints: DesignConstraint[],
+  node: NodeId,
+  segments: SketchSegment2D[],
+): SketchConstraint[] {
+  const out: SketchConstraint[] = [];
+  for (const c of constraints) {
+    if (!referencesSketchNode(c, node)) continue;
+    const k = c.kind;
+    switch (k.type) {
+      case "horizontal":
+        if (k.a.kind === "sketchSegment") {
+          out.push({ type: "Horizontal", line: k.a.segment });
+        }
+        break;
+      case "vertical":
+        if (k.a.kind === "sketchSegment") {
+          out.push({ type: "Vertical", line: k.a.segment });
+        }
+        break;
+      case "parallel":
+        if (k.a.kind === "sketchSegment" && k.b.kind === "sketchSegment") {
+          out.push({ type: "Parallel", lineA: k.a.segment, lineB: k.b.segment });
+        }
+        break;
+      case "perpendicular":
+        if (k.a.kind === "sketchSegment" && k.b.kind === "sketchSegment") {
+          out.push({ type: "Perpendicular", lineA: k.a.segment, lineB: k.b.segment });
+        }
+        break;
+      case "equalLength":
+        if (k.a.kind === "sketchSegment" && k.b.kind === "sketchSegment") {
+          out.push({ type: "EqualLength", lineA: k.a.segment, lineB: k.b.segment });
+        }
+        break;
+      case "length": {
+        const val = Number(k.value);
+        if (k.a.kind === "sketchSegment" && Number.isFinite(val)) {
+          out.push({ type: "Length", line: k.a.segment, length: val });
+        }
+        break;
+      }
+      case "angle": {
+        const val = Number(k.value);
+        if (k.a.kind === "sketchSegment" && k.b.kind === "sketchSegment" && Number.isFinite(val)) {
+          out.push({ type: "Angle", lineA: k.a.segment, lineB: k.b.segment, angleDeg: val });
+        }
+        break;
+      }
+      case "fixed": {
+        const point = anchorToEntityRef(k.a, segments);
+        const seg = k.a.kind === "sketchPoint" ? segments[k.a.segment] : undefined;
+        if (point && seg) {
+          const pos =
+            k.a.kind === "sketchPoint" && k.a.point === "end"
+              ? seg.end
+              : k.a.kind === "sketchPoint" && k.a.point === "center" && seg.type === "Arc"
+                ? seg.center
+                : seg.start;
+          out.push({ type: "Fixed", point, x: pos.x, y: pos.y });
+        }
+        break;
+      }
+      case "coincident": {
+        const pointA = anchorToEntityRef(k.a, segments);
+        const pointB = anchorToEntityRef(k.b, segments);
+        if (pointA && pointB) {
+          out.push({ type: "Coincident", pointA, pointB });
+        }
+        break;
+      }
+      case "distance": {
+        const pointA = anchorToEntityRef(k.a, segments);
+        const pointB = anchorToEntityRef(k.b, segments);
+        const val = Number(k.value);
+        if (pointA && pointB && Number.isFinite(val)) {
+          out.push({ type: "Distance", pointA, pointB, distance: val });
+        }
+        break;
+      }
+    }
+  }
+  return out;
 }

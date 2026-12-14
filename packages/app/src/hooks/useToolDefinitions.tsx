@@ -43,6 +43,7 @@ import { GitBranch } from "@phosphor-icons/react/dist/ssr/GitBranch";
 import { Equals } from "@phosphor-icons/react/dist/ssr/Equals";
 import { GridFour } from "@phosphor-icons/react/dist/ssr/GridFour";
 import { Crosshair } from "@phosphor-icons/react/dist/ssr/Crosshair";
+import { Cursor } from "@phosphor-icons/react/dist/ssr/Cursor";
 
 import {
   useDocumentStore,
@@ -59,6 +60,7 @@ import {
   getNodePcb,
   defaultPendingOperation,
   t,
+  tFmt,
   type ToolbarTab,
   type PrimitiveKind,
   type BooleanType,
@@ -120,28 +122,28 @@ export function getAllTabs(): ToolTabMeta[] {
     { id: "assembly", label: t("toolbar.tab.assembly"), icon: Package },
     { id: "simulate", label: t("toolbar.tab.simulate"), icon: Play },
     { id: "build", label: t("toolbar.tab.export"), icon: Export },
-    { id: "circuit", label: "Circuit", icon: Circuitry },
+    { id: "circuit", label: t("toolbar.tab.circuit"), icon: Circuitry },
   ];
 }
 
 /** @deprecated Use getAllTabs() for i18n support */
 export const ALL_TABS: ToolTabMeta[] = getAllTabs();
 
-const PRIMITIVES: { kind: PrimitiveKind; icon: ToolIcon; label: string }[] = [
-  { kind: "cube", icon: Cube, label: "Box" },
-  { kind: "cylinder", icon: Cylinder, label: "Cylinder" },
-  { kind: "sphere", icon: Globe, label: "Sphere" },
+const PRIMITIVE_DEFS: { kind: PrimitiveKind; icon: ToolIcon; labelKey: "toolbar.tool.box" | "toolbar.tool.cyl" | "toolbar.tool.sph" }[] = [
+  { kind: "cube", icon: Cube, labelKey: "toolbar.tool.box" },
+  { kind: "cylinder", icon: Cylinder, labelKey: "toolbar.tool.cyl" },
+  { kind: "sphere", icon: Globe, labelKey: "toolbar.tool.sph" },
 ];
 
-const BOOLEANS: {
+const BOOLEAN_DEFS: {
   type: BooleanType;
   icon: ToolIcon;
-  label: string;
+  labelKey: "toolbar.tool.union" | "toolbar.tool.diff" | "toolbar.tool.isect";
   shortcut: string;
 }[] = [
-  { type: "union", icon: Unite, label: "Union", shortcut: "⌘⇧U" },
-  { type: "difference", icon: Subtract, label: "Difference", shortcut: "⌘⇧D" },
-  { type: "intersection", icon: Intersect, label: "Intersection", shortcut: "⌘⇧I" },
+  { type: "union", icon: Unite, labelKey: "toolbar.tool.union", shortcut: "⌘⇧U" },
+  { type: "difference", icon: Subtract, labelKey: "toolbar.tool.diff", shortcut: "⌘⇧D" },
+  { type: "intersection", icon: Intersect, labelKey: "toolbar.tool.isect", shortcut: "⌘⇧I" },
 ];
 
 /** Dispatch helper for the modify dialogs, which are owned by ToolDialogs. */
@@ -164,7 +166,7 @@ export function useToolDefinitions(): {
   tabs: ToolTabMeta[];
   renderSimulateExtras: (opts?: { compact?: boolean }) => ReactNode;
 } {
-  useLocaleStore((s) => s.locale);
+  const locale = useLocaleStore((s) => s.locale);
 
   // Document
   const addPrimitive = useDocumentStore((s) => s.addPrimitive);
@@ -272,11 +274,12 @@ export function useToolDefinitions(): {
 
   void hasInstances;
 
+  const buildLabel = t("toolbar.tool.build");
   const buildTooltip = !hasSceneParts
-    ? "Build (add geometry first)"
+    ? tFmt("toolbar.tip.add_geometry", { label: buildLabel })
     : estimatedPrice
-      ? `Build (~$${estimatedPrice.toFixed(0)})`
-      : "Build";
+      ? tFmt("toolbar.tip.build_price", { price: estimatedPrice.toFixed(0) })
+      : buildLabel;
 
   const byTab = useMemo<Record<ToolbarTab, ToolDef[]>>(() => {
     const color = (tab: ToolbarTab) => TAB_COLORS[tab];
@@ -317,24 +320,27 @@ export function useToolDefinitions(): {
     }
 
     const create: ToolDef[] = [
-      ...PRIMITIVES.map(({ kind, icon, label }) => ({
-        id: `create-${kind}`,
-        tab: "create" as const,
-        label,
-        tooltip: `Add ${label}`,
-        icon,
-        enabled: !sketchActive,
-        pulse:
-          (kind === "cube" && shouldPulse("add-cube")) ||
-          (kind === "cylinder" && shouldPulse("add-cylinder")),
-        iconColor: color("create"),
-        onClick: () => handleAddPrimitive(kind),
-      })),
+      ...PRIMITIVE_DEFS.map(({ kind, icon, labelKey }) => {
+        const label = t(labelKey);
+        return {
+          id: `create-${kind}`,
+          tab: "create" as const,
+          label,
+          tooltip: tFmt("toolbar.tip.add", { label }),
+          icon,
+          enabled: !sketchActive,
+          pulse:
+            (kind === "cube" && shouldPulse("add-cube")) ||
+            (kind === "cylinder" && shouldPulse("add-cylinder")),
+          iconColor: color("create"),
+          onClick: () => handleAddPrimitive(kind),
+        };
+      }),
       {
         id: "create-sketch",
         tab: "create",
-        label: "Sketch",
-        tooltip: "New Sketch (S)",
+        label: t("toolbar.tool.sketch"),
+        tooltip: t("toolbar.tip.sketch"),
         icon: PencilSimple,
         shortcut: "S",
         enabled: !sketchActive,
@@ -349,8 +355,8 @@ export function useToolDefinitions(): {
       {
         id: "create-text",
         tab: "create",
-        label: "Text",
-        tooltip: "Add Text",
+        label: t("toolbar.tool.text"),
+        tooltip: t("toolbar.tip.text"),
         icon: TextT,
         enabled: !sketchActive,
         iconColor: color("create"),
@@ -359,8 +365,8 @@ export function useToolDefinitions(): {
       {
         id: "create-pcb",
         tab: "create",
-        label: "PCB",
-        tooltip: "Add PCB Board",
+        label: t("toolbar.tool.pcb"),
+        tooltip: t("toolbar.tip.pcb"),
         icon: Circuitry,
         enabled: !sketchActive,
         iconColor: color("create"),
@@ -368,12 +374,15 @@ export function useToolDefinitions(): {
       },
     ];
 
+    const moveLabel = t("toolbar.tool.move");
+    const rotateLabel = t("toolbar.tool.rotate");
+    const scaleLabel = t("toolbar.tool.scale");
     const transform: ToolDef[] = [
       {
         id: "transform-move",
         tab: "transform",
-        label: "Move",
-        tooltip: !hasSelection ? "Move (select a part)" : "Move (M)",
+        label: moveLabel,
+        tooltip: !hasSelection ? tFmt("toolbar.tip.select_part", { label: moveLabel }) : `${moveLabel} (M)`,
         icon: ArrowsOutCardinal,
         shortcut: "M",
         enabled: hasSelection && viewMode !== "2d",
@@ -384,8 +393,8 @@ export function useToolDefinitions(): {
       {
         id: "transform-rotate",
         tab: "transform",
-        label: "Rotate",
-        tooltip: !hasSelection ? "Rotate (select a part)" : "Rotate (R)",
+        label: rotateLabel,
+        tooltip: !hasSelection ? tFmt("toolbar.tip.select_part", { label: rotateLabel }) : `${rotateLabel} (R)`,
         icon: ArrowsClockwise,
         shortcut: "R",
         enabled: hasSelection && viewMode !== "2d",
@@ -396,8 +405,8 @@ export function useToolDefinitions(): {
       {
         id: "transform-scale",
         tab: "transform",
-        label: "Scale",
-        tooltip: !hasSelection ? "Scale (select a part)" : "Scale (S)",
+        label: scaleLabel,
+        tooltip: !hasSelection ? tFmt("toolbar.tip.select_part", { label: scaleLabel }) : `${scaleLabel} (S)`,
         icon: ArrowsOut,
         shortcut: "S",
         enabled: hasSelection && viewMode !== "2d",
@@ -407,28 +416,37 @@ export function useToolDefinitions(): {
       },
     ];
 
-    const combine: ToolDef[] = BOOLEANS.map(({ type, icon, label, shortcut }) => ({
-      id: `combine-${type}`,
-      tab: "combine" as const,
-      label,
-      tooltip: !hasTwoSelected
-        ? `${label} (select 2 parts)`
-        : `${label} (${shortcut})`,
-      icon,
-      shortcut,
-      enabled: hasTwoSelected,
-      pulse: type === "difference" && shouldPulse("subtract"),
-      iconColor: color("combine"),
-      onClick: () => handleBoolean(type),
-    }));
+    const combine: ToolDef[] = BOOLEAN_DEFS.map(({ type, icon, labelKey, shortcut }) => {
+      const label = t(labelKey);
+      return {
+        id: `combine-${type}`,
+        tab: "combine" as const,
+        label,
+        tooltip: !hasTwoSelected
+          ? tFmt("toolbar.tip.select_2parts", { label })
+          : `${label} (${shortcut})`,
+        icon,
+        shortcut,
+        enabled: hasTwoSelected,
+        pulse: type === "difference" && shouldPulse("subtract"),
+        iconColor: color("combine"),
+        onClick: () => handleBoolean(type),
+      };
+    });
 
     const modifyEnabled = hasOnePartSelected && !sketchActive;
+    const filletLabel = t("toolbar.tool.fillet");
+    const chamferLabel = t("toolbar.tool.chamfer");
+    const shellLabel = t("toolbar.tool.shell");
+    const patternLabel = t("toolbar.tool.pattern");
+    const mirrorLabel = t("toolbar.tool.mirror");
+    const stitchLabel = t("toolbar.tool.stitch");
     const modify: ToolDef[] = [
       {
         id: "modify-fillet",
         tab: "modify",
-        label: "Fillet",
-        tooltip: !hasOnePartSelected ? "Fillet (select a part)" : "Fillet",
+        label: filletLabel,
+        tooltip: !hasOnePartSelected ? tFmt("toolbar.tip.select_part", { label: filletLabel }) : filletLabel,
         icon: Circle,
         enabled: modifyEnabled,
         iconColor: color("modify"),
@@ -437,8 +455,8 @@ export function useToolDefinitions(): {
       {
         id: "modify-chamfer",
         tab: "modify",
-        label: "Chamfer",
-        tooltip: !hasOnePartSelected ? "Chamfer (select a part)" : "Chamfer",
+        label: chamferLabel,
+        tooltip: !hasOnePartSelected ? tFmt("toolbar.tip.select_part", { label: chamferLabel }) : chamferLabel,
         icon: Octagon,
         enabled: modifyEnabled,
         iconColor: color("modify"),
@@ -447,8 +465,8 @@ export function useToolDefinitions(): {
       {
         id: "modify-shell",
         tab: "modify",
-        label: "Shell",
-        tooltip: !hasOnePartSelected ? "Shell (select a part)" : "Shell",
+        label: shellLabel,
+        tooltip: !hasOnePartSelected ? tFmt("toolbar.tip.select_part", { label: shellLabel }) : shellLabel,
         icon: CubeTransparent,
         enabled: modifyEnabled,
         iconColor: color("modify"),
@@ -457,8 +475,8 @@ export function useToolDefinitions(): {
       {
         id: "modify-pattern",
         tab: "modify",
-        label: "Pattern",
-        tooltip: !hasOnePartSelected ? "Pattern (select a part)" : "Pattern",
+        label: patternLabel,
+        tooltip: !hasOnePartSelected ? tFmt("toolbar.tip.select_part", { label: patternLabel }) : patternLabel,
         icon: DotsThree,
         enabled: modifyEnabled,
         iconColor: color("modify"),
@@ -467,8 +485,8 @@ export function useToolDefinitions(): {
       {
         id: "modify-mirror",
         tab: "modify",
-        label: "Mirror",
-        tooltip: !hasOnePartSelected ? "Mirror (select a part)" : "Mirror",
+        label: mirrorLabel,
+        tooltip: !hasOnePartSelected ? tFmt("toolbar.tip.select_part", { label: mirrorLabel }) : mirrorLabel,
         icon: ArrowsHorizontal,
         enabled: modifyEnabled,
         iconColor: color("modify"),
@@ -477,12 +495,12 @@ export function useToolDefinitions(): {
       {
         id: "modify-stitch",
         tab: "modify",
-        label: "Stitch",
+        label: stitchLabel,
         tooltip: !hasOnePartSelected
-          ? "Stitch (select a part)"
+          ? tFmt("toolbar.tip.select_part", { label: stitchLabel })
           : !selectedPartStitchEligible
-            ? "Stitch (requires text/extrude/revolve/sweep/loft)"
-            : "Stitch",
+            ? t("toolbar.tip.stitch_req")
+            : stitchLabel,
         icon: Scissors,
         enabled: modifyEnabled && selectedPartStitchEligible,
         iconColor: color("modify"),
@@ -490,14 +508,15 @@ export function useToolDefinitions(): {
       },
     ];
 
+    const createPartLabel = t("toolbar.tool.part");
     const assembly: ToolDef[] = [
       {
         id: "assembly-create-part",
         tab: "assembly",
-        label: "Create Part",
+        label: createPartLabel,
         tooltip: !hasOnePartSelected
-          ? "Create Part Definition (select a part)"
-          : "Create Part Definition",
+          ? tFmt("toolbar.tip.select_part", { label: createPartLabel })
+          : t("toolbar.tip.create_part"),
         icon: Package,
         enabled: hasOnePartSelected && !sketchActive,
         iconColor: color("assembly"),
@@ -506,10 +525,10 @@ export function useToolDefinitions(): {
       {
         id: "assembly-insert",
         tab: "assembly",
-        label: "Insert",
+        label: t("toolbar.tool.instance"),
         tooltip: !hasPartDefs
-          ? "Insert Instance (create a part def first)"
-          : "Insert Instance",
+          ? t("toolbar.tip.insert_need")
+          : t("toolbar.tip.insert"),
         icon: PlusSquare,
         enabled: hasPartDefs && !sketchActive,
         iconColor: color("assembly"),
@@ -518,10 +537,10 @@ export function useToolDefinitions(): {
       {
         id: "assembly-joint",
         tab: "assembly",
-        label: "Joint",
+        label: t("toolbar.tool.joint"),
         tooltip: !hasTwoInstancesSelected
-          ? "Add Joint (select 2 instances)"
-          : "Add Joint",
+          ? t("toolbar.tip.joint_need")
+          : t("toolbar.tip.joint"),
         icon: LinkSimple,
         enabled: hasTwoInstancesSelected && !sketchActive,
         iconColor: color("assembly"),
@@ -529,16 +548,20 @@ export function useToolDefinitions(): {
       },
     ];
 
+    const playLabel = t("toolbar.tool.play");
+    const stopLabel = t("toolbar.tool.stop");
+    const stepLabel = t("toolbar.tool.step");
+    const recordLabel = t("toolbar.tool.record");
     const simulate: ToolDef[] = [
       {
         id: "simulate-play",
         tab: "simulate",
-        label: simMode === "running" ? "Pause" : "Play",
+        label: simMode === "running" ? t("toolbar.tool.pause") : playLabel,
         tooltip: !hasJoints
-          ? "Play (add joints to simulate)"
+          ? tFmt("toolbar.tip.add_joints", { label: playLabel })
           : simMode === "running"
-            ? "Pause Simulation"
-            : "Play Simulation",
+            ? t("toolbar.tip.pause")
+            : t("toolbar.tip.play"),
         icon: simMode === "running" ? Pause : Play,
         enabled: hasJoints && physicsAvailable && !sketchActive,
         active: simMode === "running",
@@ -555,8 +578,8 @@ export function useToolDefinitions(): {
       {
         id: "simulate-stop",
         tab: "simulate",
-        label: "Stop",
-        tooltip: !hasJoints ? "Stop (add joints to simulate)" : "Stop Simulation",
+        label: stopLabel,
+        tooltip: !hasJoints ? tFmt("toolbar.tip.add_joints", { label: stopLabel }) : t("toolbar.tip.stop"),
         icon: Stop,
         enabled: hasJoints && simMode !== "off" && !sketchActive,
         iconColor: color("simulate"),
@@ -565,8 +588,8 @@ export function useToolDefinitions(): {
       {
         id: "simulate-step",
         tab: "simulate",
-        label: "Step",
-        tooltip: !hasJoints ? "Step (add joints to simulate)" : "Step Simulation",
+        label: stepLabel,
+        tooltip: !hasJoints ? tFmt("toolbar.tip.add_joints", { label: stepLabel }) : t("toolbar.tip.step"),
         icon: FastForward,
         enabled:
           hasJoints && simMode !== "running" && physicsAvailable && !sketchActive,
@@ -578,19 +601,19 @@ export function useToolDefinitions(): {
         tab: "simulate",
         label:
           recordingStatus === "recording" || recordingStatus === "paused"
-            ? "Stop Recording"
+            ? t("toolbar.tool.stop_record")
             : recordingStatus === "saving"
-              ? "Saving…"
-              : "Record",
+              ? t("toolbar.tool.saving")
+              : recordLabel,
         tooltip: !hasJoints
-          ? "Record (add joints to simulate)"
+          ? tFmt("toolbar.tip.add_joints", { label: recordLabel })
           : !physicsAvailable
-            ? "Record (physics unavailable)"
+            ? t("toolbar.tip.record_unavail")
             : recordingStatus === "recording" || recordingStatus === "paused"
-              ? "Stop recording and save video"
+              ? t("toolbar.tip.record_stop")
               : recordingStatus === "saving"
-                ? "Saving recording…"
-                : "Record simulation to video file",
+                ? t("toolbar.tip.record_saving")
+                : t("toolbar.tip.record"),
         icon: Circle,
         enabled:
           hasJoints &&
@@ -619,8 +642,8 @@ export function useToolDefinitions(): {
       {
         id: "simulate-analyze",
         tab: "simulate",
-        label: "Analyze",
-        tooltip: "Open Analyze Panel (FEA, tolerance stackup)",
+        label: t("toolbar.tool.analyze"),
+        tooltip: t("toolbar.tip.analyze"),
         icon: Gauge,
         enabled: !sketchActive,
         iconColor: color("simulate"),
@@ -628,11 +651,15 @@ export function useToolDefinitions(): {
       },
     ];
 
+    const stlLabel = t("toolbar.tool.stl");
+    const glbLabel = t("toolbar.tool.glb");
+    const stepExpLabel = t("toolbar.tool.step_export");
+    const printLabel = t("toolbar.tool.print");
     const build: ToolDef[] = [
       {
         id: "build-build",
         tab: "build",
-        label: "Build",
+        label: t("toolbar.tool.build"),
         tooltip: buildTooltip,
         icon: Sparkle,
         enabled: hasSceneParts,
@@ -648,8 +675,8 @@ export function useToolDefinitions(): {
       {
         id: "build-3d",
         tab: "build",
-        label: "3D",
-        tooltip: "3D View",
+        label: t("toolbar.tool.view3d"),
+        tooltip: t("toolbar.tip.view3d"),
         icon: Cube3D,
         enabled: true,
         active: viewMode === "3d",
@@ -659,8 +686,8 @@ export function useToolDefinitions(): {
       {
         id: "build-2d",
         tab: "build",
-        label: "2D",
-        tooltip: "2D Drawing View",
+        label: t("toolbar.tool.view2d"),
+        tooltip: t("toolbar.tip.view2d"),
         icon: Blueprint,
         enabled: true,
         active: viewMode === "2d",
@@ -670,8 +697,8 @@ export function useToolDefinitions(): {
       {
         id: "build-stl",
         tab: "build",
-        label: "STL",
-        tooltip: hasSceneParts ? "Export STL" : "Export STL (add geometry first)",
+        label: stlLabel,
+        tooltip: hasSceneParts ? tFmt("toolbar.tip.export_fmt", { fmt: "STL" }) : tFmt("toolbar.tip.add_geometry", { label: stlLabel }),
         icon: Download,
         enabled: hasSceneParts,
         iconColor: color("build"),
@@ -688,8 +715,8 @@ export function useToolDefinitions(): {
       {
         id: "build-glb",
         tab: "build",
-        label: "GLB",
-        tooltip: hasSceneParts ? "Export GLB" : "Export GLB (add geometry first)",
+        label: glbLabel,
+        tooltip: hasSceneParts ? tFmt("toolbar.tip.export_fmt", { fmt: "GLB" }) : tFmt("toolbar.tip.add_geometry", { label: glbLabel }),
         icon: Download,
         enabled: hasSceneParts,
         iconColor: color("build"),
@@ -706,8 +733,8 @@ export function useToolDefinitions(): {
       {
         id: "build-step",
         tab: "build",
-        label: "STEP",
-        tooltip: hasSceneParts ? "Export STEP" : "Export STEP (add geometry first)",
+        label: stepExpLabel,
+        tooltip: hasSceneParts ? tFmt("toolbar.tip.export_fmt", { fmt: "STEP" }) : tFmt("toolbar.tip.add_geometry", { label: stepExpLabel }),
         icon: Download,
         enabled: hasSceneParts,
         iconColor: color("build"),
@@ -735,10 +762,10 @@ export function useToolDefinitions(): {
       {
         id: "build-gerber",
         tab: "build",
-        label: "Gerbers",
+        label: t("toolbar.tool.gerber"),
         tooltip: hasPcb
-          ? "Export Gerber fabrication files (.zip)"
-          : "Export Gerbers (add a PCB board first)",
+          ? t("toolbar.tip.gerber")
+          : t("toolbar.tip.gerber_need"),
         icon: Download,
         enabled: hasPcb,
         iconColor: color("build"),
@@ -771,8 +798,8 @@ export function useToolDefinitions(): {
       {
         id: "build-print",
         tab: "build",
-        label: "Print",
-        tooltip: hasSceneParts ? "Open Print Settings" : "Print (add geometry first)",
+        label: printLabel,
+        tooltip: hasSceneParts ? t("toolbar.tip.print") : tFmt("toolbar.tip.add_geometry", { label: printLabel }),
         icon: Printer,
         enabled: hasSceneParts && !sketchActive,
         iconColor: color("build"),
@@ -784,8 +811,8 @@ export function useToolDefinitions(): {
       {
         id: "build-cam",
         tab: "build",
-        label: "CAM",
-        tooltip: "Open CAM Panel",
+        label: t("toolbar.tool.cam"),
+        tooltip: t("toolbar.tip.cam"),
         icon: Path,
         enabled: !sketchActive,
         iconColor: color("build"),
@@ -794,8 +821,8 @@ export function useToolDefinitions(): {
       {
         id: "build-ecad",
         tab: "build",
-        label: "ECAD",
-        tooltip: "Open Electronics Workspace",
+        label: t("toolbar.tool.ecad"),
+        tooltip: t("toolbar.tip.ecad"),
         icon: Circuitry,
         enabled: !sketchActive,
         iconColor: color("build"),
@@ -812,8 +839,8 @@ export function useToolDefinitions(): {
       {
         id: "build-emb",
         tab: "build",
-        label: "Emb",
-        tooltip: "Open Embroidery Panel",
+        label: t("toolbar.tool.emb"),
+        tooltip: t("toolbar.tip.emb"),
         icon: Scissors,
         enabled: !sketchActive,
         iconColor: color("build"),
@@ -821,17 +848,7 @@ export function useToolDefinitions(): {
       },
     ];
 
-    // ---------------------------------------------------------------------
-    // Sketch tab — visible only while a sketch is active. Operations come
-    // first (they're the verbs people usually start with) followed by draw
-    // primitives, constraints, and snap toggles. Confirmation/cancel live
-    // in the dedicated SketchConfirmationCorner overlay, not here.
-    // ---------------------------------------------------------------------
     function handleBeginOperation(kind: PendingOperation["kind"]) {
-      // If we're already mid-sketch, swap params; otherwise stash the op
-      // and route the user through face-selection. The per-face entry hook
-      // (selectFace -> enterSketchMode) preserves pendingOperation across
-      // the transition.
       sketchBeginOperation(defaultPendingOperation(kind));
       if (!sketchActive) {
         if (parts.length > 0) enterFaceSelectionMode();
@@ -846,8 +863,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-extrude",
         tab: "sketch",
-        label: "Extrude",
-        tooltip: "Extrude profile (E)",
+        label: t("toolbar.tool.extrude"),
+        tooltip: t("toolbar.tip.extrude"),
         icon: ArrowUp,
         shortcut: "E",
         enabled: true,
@@ -858,8 +875,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-revolve",
         tab: "sketch",
-        label: "Revolve",
-        tooltip: "Revolve profile",
+        label: t("toolbar.tool.revolve"),
+        tooltip: t("toolbar.tip.revolve"),
         icon: ArrowsClockwise,
         enabled: true,
         active: opActive("revolve"),
@@ -869,8 +886,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-sweep",
         tab: "sketch",
-        label: "Sweep",
-        tooltip: "Sweep profile",
+        label: t("toolbar.tool.sweep"),
+        tooltip: t("toolbar.tip.sweep"),
         icon: Spiral,
         enabled: true,
         active: opActive("sweep"),
@@ -880,8 +897,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-loft",
         tab: "sketch",
-        label: "Loft",
-        tooltip: "Loft profiles",
+        label: t("toolbar.tool.loft"),
+        tooltip: t("toolbar.tip.loft"),
         icon: Stack,
         enabled: true,
         active: opActive("loft") || sketchLoftMode,
@@ -892,10 +909,24 @@ export function useToolDefinitions(): {
 
     const sketchDraw: ToolDef[] = [
       {
+        id: "sketch-select",
+        tab: "sketch",
+        label: t("toolbar.tool.select"),
+        tooltip: t("toolbar.tip.select"),
+        icon: Cursor,
+        shortcut: "V",
+        enabled: sketchActive,
+        active: sketchActive && sketchTool === "select" && sketchConstraintTool === "none",
+        iconColor: color("sketch"),
+        onClick: () => {
+          setSketchTool("select");
+        },
+      },
+      {
         id: "sketch-line",
         tab: "sketch",
-        label: "Line",
-        tooltip: "Line (L)",
+        label: t("toolbar.tool.line"),
+        tooltip: t("toolbar.tip.line"),
         icon: LineSegment,
         shortcut: "L",
         enabled: sketchActive,
@@ -909,8 +940,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-rectangle",
         tab: "sketch",
-        label: "Rect",
-        tooltip: "Rectangle (R)",
+        label: t("toolbar.tool.rect"),
+        tooltip: t("toolbar.tip.rect"),
         icon: Rectangle,
         shortcut: "R",
         enabled: sketchActive,
@@ -924,8 +955,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-circle",
         tab: "sketch",
-        label: "Circle",
-        tooltip: "Circle (C)",
+        label: t("toolbar.tool.circle"),
+        tooltip: t("toolbar.tip.circle"),
         icon: Circle,
         shortcut: "C",
         enabled: sketchActive,
@@ -942,15 +973,14 @@ export function useToolDefinitions(): {
       {
         id: "sketch-c-horizontal",
         tab: "sketch",
-        label: "Horiz",
-        tooltip: "Horizontal — select 1 segment",
+        label: t("toolbar.tool.horiz"),
+        tooltip: t("toolbar.tip.horiz"),
         icon: ArrowsHorizontal,
         enabled: sketchActive && sketchSegmentCount > 0,
         active: sketchConstraintTool === "horizontal",
         iconColor: color("sketch"),
         onClick: () => {
           if (sketchConstraintTool === "horizontal") {
-            // Apply if ready, otherwise toggle off
             if (sketchSelectedSegments.length === 1) sketchApplyHorizontal();
             else sketchClearSelection();
           } else {
@@ -961,8 +991,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-c-vertical",
         tab: "sketch",
-        label: "Vert",
-        tooltip: "Vertical — select 1 segment",
+        label: t("toolbar.tool.vert"),
+        tooltip: t("toolbar.tip.vert"),
         icon: ArrowsVertical,
         enabled: sketchActive && sketchSegmentCount > 0,
         active: sketchConstraintTool === "vertical",
@@ -979,8 +1009,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-c-length",
         tab: "sketch",
-        label: "Length",
-        tooltip: "Length — select 1 segment",
+        label: t("toolbar.tool.length"),
+        tooltip: t("toolbar.tip.length"),
         icon: Ruler,
         enabled: sketchActive && sketchSegmentCount > 0,
         active: sketchConstraintTool === "length",
@@ -993,8 +1023,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-c-parallel",
         tab: "sketch",
-        label: "Para",
-        tooltip: "Parallel — select 2 segments",
+        label: t("toolbar.tool.para"),
+        tooltip: t("toolbar.tip.para"),
         icon: GitBranch,
         enabled: sketchActive && sketchSegmentCount > 0,
         active: sketchConstraintTool === "parallel",
@@ -1011,8 +1041,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-c-perp",
         tab: "sketch",
-        label: "Perp",
-        tooltip: "Perpendicular — select 2 segments",
+        label: t("toolbar.tool.perp"),
+        tooltip: t("toolbar.tip.perp"),
         icon: GitBranch,
         enabled: sketchActive && sketchSegmentCount > 0,
         active: sketchConstraintTool === "perpendicular",
@@ -1029,8 +1059,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-c-equal",
         tab: "sketch",
-        label: "Equal",
-        tooltip: "Equal length — select 2 segments",
+        label: t("toolbar.tool.equal"),
+        tooltip: t("toolbar.tip.equal"),
         icon: Equals,
         enabled: sketchActive && sketchSegmentCount > 0,
         active: sketchConstraintTool === "equal",
@@ -1047,8 +1077,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-solve",
         tab: "sketch",
-        label: "Solve",
-        tooltip: "Solve constraints",
+        label: t("toolbar.tool.solve"),
+        tooltip: t("toolbar.tip.solve"),
         icon: Play,
         enabled: sketchActive && sketchConstraintCount > 0,
         iconColor: color("sketch"),
@@ -1060,8 +1090,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-snap-grid",
         tab: "sketch",
-        label: "Grid",
-        tooltip: "Toggle grid snap (G)",
+        label: t("toolbar.tool.grid"),
+        tooltip: t("toolbar.tip.grid"),
         icon: GridFour,
         shortcut: "G",
         enabled: sketchActive,
@@ -1072,8 +1102,8 @@ export function useToolDefinitions(): {
       {
         id: "sketch-snap-point",
         tab: "sketch",
-        label: "Point",
-        tooltip: "Toggle point snap (P)",
+        label: t("toolbar.tool.point"),
+        tooltip: t("toolbar.tip.point"),
         icon: Crosshair,
         shortcut: "P",
         enabled: sketchActive,
@@ -1163,6 +1193,7 @@ export function useToolDefinitions(): {
     pointSnap,
     toggleGridSnap,
     togglePointSnap,
+    locale,
   ]);
 
   const renderSimulateExtras = (opts?: { compact?: boolean }): ReactNode => {
@@ -1186,7 +1217,7 @@ export function useToolDefinitions(): {
           value={playbackSpeed}
           onChange={(e) => setPlaybackSpeed(parseFloat(e.target.value))}
           className={compact ? "flex-1 h-1 accent-brand" : "w-16 h-1 accent-brand"}
-          title="Playback Speed"
+          title={t("toolbar.tip.playback_speed")}
           disabled={!hasJoints}
         />
       </div>

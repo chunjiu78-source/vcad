@@ -915,9 +915,9 @@ export function App() {
 
   const viewportStack = (
     <>
-      <Suspense fallback={null}>
+      <AsyncBoundary region="viewport" fallback={null}>
         <Viewport />
-      </Suspense>
+      </AsyncBoundary>
 
       {/* Read-only share banner — fixed to the top of the viewport region */}
       <div className="absolute inset-x-0 top-0 z-30 pointer-events-none">

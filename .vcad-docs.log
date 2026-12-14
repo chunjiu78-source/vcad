@@ -1,0 +1,12 @@
+   ▲ Next.js 15.5.12
+   - Local:        http://localhost:3000
+   - Network:      http://192.168.0.75:3000
+
+ ✓ Starting...
+ ✓ Ready in 1747ms
+ ○ Compiling / ...
+ GET / 200 in 15363ms
+ GET /guides/modeling/constraints 200 in 7746ms
+ GET /reference/app/sketch-mode 200 in 2050ms
+ GET /tutorials/app/04-sketch-extrude 200 in 1936ms
+ GET /tutorials/app/sketch-extrude 200 in 201ms
