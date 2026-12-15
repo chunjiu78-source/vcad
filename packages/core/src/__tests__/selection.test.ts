@@ -83,6 +83,31 @@ describe("selection store", () => {
     });
   });
 
+  it("setHoveredItem() and setHoveredPartId() deduplicate equal items", () => {
+    let notifications = 0;
+    const unsub = useUiStore.subscribe(() => {
+      notifications++;
+    });
+    try {
+      useUiStore.getState().setHoveredItem({ kind: "face", partId: "p1", faceIndex: 2 });
+      expect(notifications).toBe(1);
+      useUiStore.getState().setHoveredItem({ kind: "face", partId: "p1", faceIndex: 2 });
+      expect(notifications).toBe(1);
+
+      useUiStore.getState().setHoveredPartId("p2");
+      expect(notifications).toBe(2);
+      useUiStore.getState().setHoveredPartId("p2");
+      expect(notifications).toBe(2);
+
+      useUiStore.getState().setHoveredPartId(null);
+      expect(notifications).toBe(3);
+      useUiStore.getState().setHoveredItem(null);
+      expect(notifications).toBe(3);
+    } finally {
+      unsub();
+    }
+  });
+
   it("clearSelection() empties both views", () => {
     useUiStore.getState().selectMultiple(["a", "b"]);
     useUiStore.getState().toggleItem({ kind: "face", partId: "a", faceIndex: 0 });

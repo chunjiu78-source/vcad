@@ -374,12 +374,20 @@ export const useUiStore = create<UiState>((set) => ({
   clearSelection: () =>
     set({ selection: [], selectedPartIds: new Set() }),
 
-  setHoveredPartId: (partId) => {
-    const hoveredItem: SelectionItem | null = partId
-      ? { kind: "part", id: partId }
-      : null;
-    set({ hoveredItem, hoveredPartId: partId });
-  },
+  setHoveredPartId: (partId) =>
+    set((s) => {
+      if (
+        s.hoveredPartId === partId &&
+        ((partId === null && s.hoveredItem === null) ||
+          (partId !== null && s.hoveredItem?.kind === "part" && s.hoveredItem.id === partId))
+      ) {
+        return s;
+      }
+      const hoveredItem: SelectionItem | null = partId
+        ? { kind: "part", id: partId }
+        : null;
+      return { hoveredItem, hoveredPartId: partId };
+    }),
 
   selectItem: (item) => {
     const selection: SelectionItem[] = item ? [item] : [];
@@ -402,7 +410,13 @@ export const useUiStore = create<UiState>((set) => ({
     set({ selection: [...items], selectedPartIds: deriveSelectedPartIds(items) }),
 
   setHoveredItem: (item) =>
-    set({ hoveredItem: item, hoveredPartId: deriveHoveredPartId(item) }),
+    set((s) => {
+      if (s.hoveredItem === item) return s;
+      if (s.hoveredItem && item && selectionItemsEqual(s.hoveredItem, item)) {
+        return s;
+      }
+      return { hoveredItem: item, hoveredPartId: deriveHoveredPartId(item) };
+    }),
 
   setSelectionFilter: (filter) => set({ selectionFilter: filter }),
 

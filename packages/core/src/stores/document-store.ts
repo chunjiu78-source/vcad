@@ -11,7 +11,10 @@ import type { DocCommand } from "@vcad/ir";
 import type { FeatureInput } from "./feature-input.js";
 import type { PendingOperation } from "./sketch-store.js";
 import { getPartTransform, sketchWorldToLocal } from "../utils/part-transform.js";
-import { normalizeSegmentsForHelixSweep } from "../sketch-math.js";
+import {
+  chainClosedProfileSegments,
+  normalizeSegmentsForHelixSweep,
+} from "../sketch-math.js";
 import { mergeSketchConstraints } from "../sketch-constraint-persist.js";
 import type {
   Bindings,
@@ -1423,9 +1426,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
     const depth = Math.sqrt(direction.x ** 2 + direction.y ** 2 + direction.z ** 2);
     const dir = depth > 0 ? { x: direction.x / depth, y: direction.y / depth, z: direction.z / depth } : { x: 0, y: 0, z: 1 };
+    const chained = chainClosedProfileSegments(segments);
     const input: Record<string, unknown> = {
       type: "Extrude",
-      sketch: sketchJson(segments, plane, origin),
+      sketch: sketchJson(chained.closed ? chained.segments : segments, plane, origin),
       depth,
       direction: [dir.x, dir.y, dir.z],
     };
@@ -1445,9 +1449,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     if (segments.length === 0) return null;
     const engine = get()._crdtEngine!;
 
+    const chained = chainClosedProfileSegments(segments);
     const result = applyCommand(engine, { type: "add_feature", feature: {
       type: "Revolve",
-      sketch: sketchJson(segments, plane, origin),
+      sketch: sketchJson(chained.closed ? chained.segments : segments, plane, origin),
       axis_origin: [axisOrigin.x, axisOrigin.y, axisOrigin.z],
       axis_dir: [axisDir.x, axisDir.y, axisDir.z],
       angle_deg: angleDeg,
@@ -1460,10 +1465,12 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     if (segments.length === 0) return null;
     const engine = get()._crdtEngine!;
 
+    const chained = chainClosedProfileSegments(segments);
+    const profileSegs = chained.closed ? chained.segments : segments;
     const sweepSegments =
       path.type === "Helix"
-        ? normalizeSegmentsForHelixSweep(segments, { turns: path.turns })
-        : segments;
+        ? normalizeSegmentsForHelixSweep(profileSegs, { turns: path.turns })
+        : profileSegs;
     const input: Record<string, unknown> = {
       type: "Sweep",
       sketch: sketchJson(sweepSegments, plane, origin),
@@ -1510,10 +1517,12 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
           )
         : 1;
 
+    const chainedTarget = chainClosedProfileSegments(targetSegments);
+    const orderedTarget = chainedTarget.closed ? chainedTarget.segments : targetSegments;
     const effectiveSegments =
       pendingOp.kind === "sweep" && pendingOp.pathType === "helix"
-        ? normalizeSegmentsForHelixSweep(targetSegments, { turns: pendingOp.turns })
-        : targetSegments;
+        ? normalizeSegmentsForHelixSweep(orderedTarget, { turns: pendingOp.turns })
+        : orderedTarget;
     const sketch = sketchJson(effectiveSegments, targetPlane, targetOrigin);
     let feature: Record<string, unknown> | null = null;
 

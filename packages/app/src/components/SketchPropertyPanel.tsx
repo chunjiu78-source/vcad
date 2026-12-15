@@ -11,6 +11,7 @@ import {
   useUiStore,
   useEngineStore,
   getSketchPlaneDirections,
+  chainClosedProfileSegments,
   formatDirection,
   negateDirection,
   t,
@@ -514,6 +515,17 @@ export function SketchPropertyPanel() {
       if (!hasSegments && pendingOperation.kind !== "loft") {
         addToast(`Nothing to ${pendingOperation.kind} — draw a profile first`, "error");
         return;
+      }
+
+      if (pendingOperation.kind === "extrude" || pendingOperation.kind === "revolve" || pendingOperation.kind === "sweep") {
+        const check = chainClosedProfileSegments(segments);
+        if (!check.closed) {
+          const gapText = Number.isFinite(check.maxGap)
+            ? `（缺口 ${check.maxGap.toFixed(2)} mm）`
+            : "";
+          addToast(`草图轮廓未闭合${gapText}，请首尾连接后再生成`, "error");
+          return;
+        }
       }
 
       try {

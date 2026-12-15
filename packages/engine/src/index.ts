@@ -4,6 +4,7 @@ import {
   evaluateDocumentTS,
   boundHelixSweepNodes,
   hasHelixSweep,
+  EvalTimeoutError,
   convertSegment,
   type EvaluateOptions,
 } from "./evaluate.js";
@@ -146,7 +147,12 @@ export function createEngineWorker(): Worker {
 }
 export { MeshCache } from "./mesh-cache.js";
 export { DependencyGraph } from "./dependency-graph.js";
-export { hasHelixSweep, boundHelixSweepNodes, type EvaluateOptions } from "./evaluate.js";
+export {
+  hasHelixSweep,
+  boundHelixSweepNodes,
+  EvalTimeoutError,
+  type EvaluateOptions,
+} from "./evaluate.js";
 // The authoritative TS-side Transform3D application (extrinsic X→Y→Z euler,
 // matrix Rz·Ry·Rx) — exported so renderers can regression-test against it.
 export { transformMesh } from "./evaluate.js";
@@ -1459,8 +1465,11 @@ export class Engine {
    */
   private solidSceneCache = new Map<string, EvaluatedScene>();
 
+  private compiledWasmModule?: WebAssembly.Module;
+
   private constructor(kernel: KernelModule, compiledWasmModule?: WebAssembly.Module) {
     this.kernel = kernel;
+    this.compiledWasmModule = compiledWasmModule;
     this.solidCache = new SolidCache();
     this.meshCache = new MeshCache();
     this.dependencyGraph = new DependencyGraph();
@@ -1479,19 +1488,31 @@ export class Engine {
       );
 
       this.workerReady = new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+        };
         const onMessage = (e: MessageEvent) => {
           if (e.data.type === "ready") {
-            worker.removeEventListener("message", onMessage);
+            cleanup();
             resolve();
           } else if (e.data.type === "error" && e.data.id === null) {
-            worker.removeEventListener("message", onMessage);
+            cleanup();
             console.warn("[ENGINE] Worker WASM init failed:", e.data.message);
             this.worker = null;
             this.workerReady = null;
             reject(new Error(e.data.message));
           }
         };
+        const onError = (err: ErrorEvent) => {
+          cleanup();
+          console.warn("[ENGINE] Worker script error during init:", err.message);
+          this.worker = null;
+          this.workerReady = null;
+          reject(new Error(err.message || "Eval worker failed to load"));
+        };
         worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
       });
 
       // Pass compiled WASM module to worker to avoid recompilation (~3s savings)
@@ -1741,6 +1762,9 @@ export class Engine {
           this.cacheScene(cacheKey, scene);
           return scene;
         } catch (e) {
+          if (e instanceof EvalTimeoutError) {
+            throw e;
+          }
           console.warn("[ENGINE] Worker eval failed, falling back to sync:", e);
         }
       }
@@ -1791,16 +1815,25 @@ export class Engine {
     const worker = this.worker!;
     const id = Math.random().toString(36).slice(2);
     return new Promise<DfmReport>((resolve, reject) => {
+      const cleanup = () => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+      };
       const onMessage = (e: MessageEvent) => {
         if (e.data.id !== id) return;
-        worker.removeEventListener("message", onMessage);
+        cleanup();
         if (e.data.type === "dfm_result") {
           resolve(e.data.report as DfmReport);
         } else if (e.data.type === "error") {
           reject(new Error(e.data.message));
         }
       };
+      const onError = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || "Eval worker crashed during DFM"));
+      };
       worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
       worker.postMessage({
         type: "run_dfm",
         id,
@@ -1846,11 +1879,21 @@ export class Engine {
     const worker = this.worker!;
     const id = Math.random().toString(36).slice(2);
     const skipClash = options.skipClashDetection ?? false;
+    const timeoutMs = options.timeoutMs;
 
     return new Promise<EvaluatedScene>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+      };
       const onMessage = (e: MessageEvent) => {
         if (e.data.id !== id) return;
-        worker.removeEventListener("message", onMessage);
+        cleanup();
 
         if (e.data.type === "result") {
           const scene = e.data.scene as EvaluatedScene;
@@ -1863,7 +1906,28 @@ export class Engine {
           reject(new Error(e.data.message));
         }
       };
+      const onError = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || "Eval worker crashed"));
+      };
+
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          cleanup();
+          // Terminate the wedged worker so an infinite WASM loop stops burning CPU,
+          // then immediately respawn a clean worker for subsequent edits.
+          if (this.worker === worker) {
+            worker.terminate();
+            this.worker = null;
+            this.workerReady = null;
+            this.initWorker(this.compiledWasmModule);
+          }
+          reject(new EvalTimeoutError(timeoutMs));
+        }, timeoutMs);
+      }
+
       worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
       worker.postMessage({
         type: "evaluate",
         id,

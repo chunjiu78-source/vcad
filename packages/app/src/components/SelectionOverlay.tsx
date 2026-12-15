@@ -244,12 +244,15 @@ function FaceHighlight({
   variant: "hover" | "selected";
 }) {
   const mesh = usePartMesh(item.partId);
-  const geometry = useMemo(() => {
+  const tris = useMemo(() => {
     if (!mesh) return null;
-    const tris = findCoplanarTriangles(mesh, item.faceIndex);
-    if (tris.length === 0) return null;
-    return buildFaceHighlightGeometry(mesh, tris);
+    return findCoplanarTriangles(mesh, item.faceIndex);
   }, [mesh, item.faceIndex]);
+
+  const geometry = useMemo(() => {
+    if (!mesh || !tris || tris.length === 0) return null;
+    return buildFaceHighlightGeometry(mesh, tris);
+  }, [mesh, tris]);
 
   useEffect(() => {
     return () => {

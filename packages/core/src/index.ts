@@ -322,6 +322,7 @@ export {
   buildRectangle,
   buildCircle,
   computeCircleSegments,
+  chainClosedProfileSegments,
   normalizeSegmentsForHelixSweep,
   computeSketchBounds,
 } from "./sketch-math.js";
@@ -331,6 +332,7 @@ export type {
   SnapResult,
   SketchBounds2D,
   CircleSegmentOptions,
+  ChainedProfileResult,
   HelixSweepNormalizeOptions,
 } from "./sketch-math.js";
 

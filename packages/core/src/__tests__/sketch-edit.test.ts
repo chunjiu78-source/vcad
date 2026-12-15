@@ -4,6 +4,7 @@ import {
   buildRectangle,
   buildCircle,
   computeCircleSegments,
+  chainClosedProfileSegments,
   normalizeSegmentsForHelixSweep,
   sketchConstraintToDesign,
   designConstraintsToSketch,
@@ -128,5 +129,30 @@ describe("sketch re-editing and constraint round-trip", () => {
     const highTurnChords = normalizeSegmentsForHelixSweep(adaptiveCircle, { turns: 10 });
     expect(highTurnChords).toHaveLength(8);
     expect(highTurnChords.every((s) => s.type === "Line")).toBe(true);
+  });
+
+  it("chains reversed and out-of-order closed loops and rejects open polylines", () => {
+    // Closed triangle where edge 2 was drawn backwards (A->C instead of C->A)
+    const reversedTriangle = [
+      { type: "Line" as const, start: { x: -20, y: 5 }, end: { x: -10, y: -5 } },
+      { type: "Line" as const, start: { x: -10, y: -5 }, end: { x: -8, y: 8 } },
+      { type: "Line" as const, start: { x: -20, y: 5 }, end: { x: -8, y: 8 } },
+    ];
+    const res = chainClosedProfileSegments(reversedTriangle);
+    expect(res.closed).toBe(true);
+    expect(res.segments).toHaveLength(3);
+    for (let i = 0; i < res.segments.length; i++) {
+      const next = res.segments[(i + 1) % res.segments.length]!;
+      expect(res.segments[i]!.end).toEqual(next.start);
+    }
+
+    // Open two-segment corner should not report closed
+    const open = [
+      { type: "Line" as const, start: { x: 0, y: 0 }, end: { x: 10, y: 0 } },
+      { type: "Line" as const, start: { x: 10, y: 0 }, end: { x: 10, y: 10 } },
+    ];
+    const openRes = chainClosedProfileSegments(open);
+    expect(openRes.closed).toBe(false);
+    expect(openRes.maxGap).toBeGreaterThan(10);
   });
 });

@@ -3,6 +3,7 @@ import {
   useSketchStore,
   useEngineStore,
   getSketchPlaneDirections,
+  chainClosedProfileSegments,
 } from "@vcad/core";
 import type { Vec3 } from "@vcad/ir";
 
@@ -60,6 +61,9 @@ export function useOperationPreview() {
         const { x_dir, y_dir, normal } = getSketchPlaneDirections(plane);
 
         try {
+          const chained = chainClosedProfileSegments(segments);
+          const profileSegments = chained.closed ? chained.segments : segments;
+
           if (pendingOperation.kind === "extrude") {
             if (segments.length === 0) {
               setPreviewMesh(null);
@@ -71,7 +75,7 @@ export function useOperationPreview() {
               y: normal.y * depth,
               z: normal.z * depth,
             };
-            const mesh = engine.evaluateExtrudePreview(origin, x_dir, y_dir, segments, direction);
+            const mesh = engine.evaluateExtrudePreview(origin, x_dir, y_dir, profileSegments, direction);
             setPreviewMesh(mesh);
           } else if (pendingOperation.kind === "revolve") {
             if (segments.length === 0) {
@@ -85,7 +89,7 @@ export function useOperationPreview() {
               origin,
               x_dir,
               y_dir,
-              segments,
+              profileSegments,
               origin,
               axisDir,
               pendingOperation.angleDeg,
@@ -114,17 +118,18 @@ export function useOperationPreview() {
                     height: pendingOperation.height,
                     turns: pendingOperation.turns,
                   };
-            const mesh = engine.evaluateSweepPreview(origin, x_dir, y_dir, segments, path);
+            const mesh = engine.evaluateSweepPreview(origin, x_dir, y_dir, profileSegments, path);
             setPreviewMesh(mesh);
           } else if (pendingOperation.kind === "loft") {
             // Combine saved profiles with the in-progress one.
             const allProfiles = [
               ...profiles.map((p) => {
                 const dirs = getSketchPlaneDirections(p.plane);
+                const c = chainClosedProfileSegments(p.segments);
                 return {
                   plane: { x_dir: dirs.x_dir, y_dir: dirs.y_dir },
                   origin: p.origin,
-                  segments: p.segments,
+                  segments: c.closed ? c.segments : p.segments,
                 };
               }),
             ];
@@ -132,7 +137,7 @@ export function useOperationPreview() {
               allProfiles.push({
                 plane: { x_dir, y_dir },
                 origin,
-                segments,
+                segments: profileSegments,
               });
             }
             if (allProfiles.length < 2) {

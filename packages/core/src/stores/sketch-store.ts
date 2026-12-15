@@ -189,6 +189,74 @@ function pointsClose(a: Vec2, b: Vec2, tolerance = 1e-4): boolean {
 }
 
 /**
+ * Append implicit `Coincident` constraints for touching segment endpoints so
+ * solving orientation/length constraints keeps closed contours connected.
+ */
+function withImplicitCornerCoincidences(
+  segments: SketchSegment2D[],
+  constraints: SketchConstraint[],
+  tolerance = 1e-4,
+): SketchConstraint[] {
+  type EndpointEntry = {
+    segIndex: number;
+    pos: Vec2;
+    ref: { type: "LineStart" | "LineEnd" | "ArcStart" | "ArcEnd"; index: number };
+  };
+
+  const endpoints: EndpointEntry[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.type === "Line") {
+      endpoints.push({ segIndex: i, pos: seg.start, ref: { type: "LineStart", index: i } });
+      endpoints.push({ segIndex: i, pos: seg.end, ref: { type: "LineEnd", index: i } });
+    } else {
+      endpoints.push({ segIndex: i, pos: seg.start, ref: { type: "ArcStart", index: i } });
+      endpoints.push({ segIndex: i, pos: seg.end, ref: { type: "ArcEnd", index: i } });
+    }
+  }
+
+  const refKey = (r: { type: string; index?: number }) => `${r.type}:${r.index ?? -1}`;
+  const existingPairs = new Set<string>();
+  for (const c of constraints) {
+    if (c.type === "Coincident") {
+      const a = refKey(c.pointA);
+      const b = refKey(c.pointB);
+      existingPairs.add(`${a}|${b}`);
+      existingPairs.add(`${b}|${a}`);
+    }
+  }
+
+  const extra: SketchConstraint[] = [];
+  const visited = new Array<boolean>(endpoints.length).fill(false);
+  for (let i = 0; i < endpoints.length; i++) {
+    if (visited[i]) continue;
+    visited[i] = true;
+    const anchor = endpoints[i]!;
+    const anchorKey = refKey(anchor.ref);
+    for (let j = i + 1; j < endpoints.length; j++) {
+      if (visited[j]) continue;
+      const other = endpoints[j]!;
+      if (!pointsClose(anchor.pos, other.pos, tolerance)) continue;
+      visited[j] = true;
+      if (anchor.segIndex === other.segIndex) continue;
+      const otherKey = refKey(other.ref);
+      const pairKey = `${anchorKey}|${otherKey}`;
+      if (!existingPairs.has(pairKey)) {
+        existingPairs.add(pairKey);
+        existingPairs.add(`${otherKey}|${anchorKey}`);
+        extra.push({
+          type: "Coincident",
+          pointA: anchor.ref,
+          pointB: other.ref,
+        });
+      }
+    }
+  }
+
+  return extra.length > 0 ? [...constraints, ...extra] : constraints;
+}
+
+/**
  * Find all segment indices in the connected component (loop or chain) containing `startIndex`.
  */
 export function findConnectedSegmentIndices(
@@ -864,9 +932,13 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     }
 
     try {
+      const solverConstraints = withImplicitCornerCoincidences(
+        state.segments,
+        state.constraints,
+      );
       const resultJson = wasm.solveSketchSegments(
         JSON.stringify(state.segments),
-        JSON.stringify(state.constraints),
+        JSON.stringify(solverConstraints),
       );
       const result = JSON.parse(resultJson) as {
         segments: SketchSegment2D[];

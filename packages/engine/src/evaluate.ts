@@ -37,10 +37,20 @@ import {
 /** Debug flag - set to true to enable verbose console logging */
 const DEBUG_EVAL = false;
 
+/** Error thrown when worker evaluation exceeds its configured timeout. */
+export class EvalTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Scene evaluation timed out after ${timeoutMs}ms`);
+    this.name = "EvalTimeoutError";
+  }
+}
+
 /** Options for document evaluation */
 export interface EvaluateOptions {
   /** Skip O(n²) clash detection for faster updates during parametric editing */
   skipClashDetection?: boolean;
+  /** Abort worker evaluation after this many milliseconds and respawn the worker. */
+  timeoutMs?: number;
 }
 
 /** Type for the kernel module */

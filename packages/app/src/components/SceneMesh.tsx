@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useMemo, useCallback, useStat
 import * as THREE from "three";
 import { Line, Html, Outlines } from "@react-three/drei";
 import { useThree } from "@react-three/fiber";
+import { MeshBVH, acceleratedRaycast, type MeshBVHOptions } from "three-mesh-bvh";
 import type { TriangleMesh, PartInfo, FaceInfo } from "@vcad/core";
 import { useUiStore, useDocumentStore, useSketchStore, isPcbBoardPart, isStitchPart, isEmbroideryPatternPart } from "@vcad/core";
 import { extractEdgesAsync } from "@/lib/edges-worker-pool";
@@ -10,7 +11,7 @@ import { useEmbroideryStore } from "@/stores/embroidery-store";
 import type { ThreeEvent } from "@react-three/fiber";
 import type { Transform3D } from "@vcad/ir";
 import { getMaterialByKey } from "@/data/materials";
-import { viewportWasDrag } from "@/lib/viewport-drag";
+import { viewportWasDrag, isCameraNavigating } from "@/lib/viewport-drag";
 import {
   hasProceduralShader,
   getProceduralShaderForMaterial,
@@ -18,6 +19,7 @@ import {
 import { useDebugOverlayStore } from "@/stores/debug-overlay-store";
 import { inspectTriangleFromMesh as runInspectTriangle } from "./TriangleInspector";
 import { pickSubFeature } from "@/lib/sub-feature-picking";
+import { findCoplanarTriangles, buildFaceHighlightGeometry } from "@/lib/sub-feature-geometry";
 import { useAnalyzeStore } from "@/stores/analyze-store";
 
 // Selection reads as brand-orange feature-edge lines (same design as the
@@ -29,13 +31,74 @@ const HOVER_EDGE_COLOR = new THREE.Color(0.62, 0.32, 0.1); // dim hover
 const FACE_HIGHLIGHT_COLOR = new THREE.Color(0x00d4ff); // cyan for face selection
 
 const DEG2RAD = Math.PI / 180;
-const NORMAL_TOLERANCE = 0.01; // Tolerance for grouping triangles by normal
 const PLACEHOLDER_LINE_POINTS: [number, number, number][] = [
   [0, 0, 0],
   [1, 0, 0],
 ];
 const MAX_FAT_EDGE_SEGMENTS = 40_000;
 const MAX_OUTLINES_TRIS = 120_000;
+const MIN_BVH_TRIS = 32;
+const MAX_EXACT_OUTLINES_TRIS = 10_000;
+
+/**
+ * Build an indirect MeshBVH on geometries large enough to benefit from
+ * O(log N) raycasting. Uses `indirect: true` so `geometry.index` keeps kernel
+ * triangle order and `e.faceIndex` aligns with `TriangleMesh.indices`.
+ */
+function buildGeometryBoundsTree(geo: THREE.BufferGeometry) {
+  const index = geo.getIndex();
+  const pos = geo.getAttribute("position");
+  if (!index || !pos || index.count < MIN_BVH_TRIS * 3 || pos.count < 3) {
+    geo.boundsTree = undefined;
+    return;
+  }
+  geo.boundsTree = new MeshBVH(geo, {
+    indirect: true,
+    maxLeafTris: 10,
+  } as MeshBVHOptions & { indirect: boolean });
+}
+
+/**
+ * Attach a synchronous BVH-accelerated raycast wrapper that immediately bails
+ * out during camera rotation/pan/zoom or while ghosted, avoiding React
+ * effect latency on pointer-down / wheel / orbit start.
+ */
+function useMeshRaycast(
+  meshRef: RefObject<THREE.Mesh | null>,
+  ghosted: boolean,
+) {
+  const ghostedRef = useRef(ghosted);
+  ghostedRef.current = ghosted;
+
+  useEffect(() => {
+    const m = meshRef.current;
+    if (!m) return;
+    const baseRaycast = m.raycast;
+
+    m.raycast = function sceneMeshRaycast(
+      this: THREE.Mesh,
+      raycaster: THREE.Raycaster,
+      intersects: THREE.Intersection[],
+    ) {
+      if (ghostedRef.current || isCameraNavigating()) return;
+      if (this.geometry.boundsTree) {
+        const prevFirstHitOnly = raycaster.firstHitOnly;
+        raycaster.firstHitOnly = true;
+        try {
+          acceleratedRaycast.call(this, raycaster, intersects);
+        } finally {
+          raycaster.firstHitOnly = prevFirstHitOnly;
+        }
+        return;
+      }
+      baseRaycast.call(this, raycaster, intersects);
+    };
+
+    return () => {
+      m.raycast = baseRaycast;
+    };
+  }, [meshRef]);
+}
 
 /**
  * Lazily extract dihedral feature edges (>15 deg) in the background Web Worker
@@ -267,108 +330,6 @@ function PbrMaterial({
   );
 }
 
-/** Find all triangle indices that share the same normal as the given triangle */
-function findCoplanarTriangles(
-  mesh: TriangleMesh,
-  targetFaceIndex: number,
-): number[] {
-  const indices = mesh.indices;
-  const positions = mesh.positions;
-
-  // Get the normal of the target triangle
-  const ti0 = indices[targetFaceIndex * 3]!;
-  const ti1 = indices[targetFaceIndex * 3 + 1]!;
-  const ti2 = indices[targetFaceIndex * 3 + 2]!;
-
-  const tv0 = new THREE.Vector3(
-    positions[ti0 * 3]!,
-    positions[ti0 * 3 + 1]!,
-    positions[ti0 * 3 + 2]!,
-  );
-  const tv1 = new THREE.Vector3(
-    positions[ti1 * 3]!,
-    positions[ti1 * 3 + 1]!,
-    positions[ti1 * 3 + 2]!,
-  );
-  const tv2 = new THREE.Vector3(
-    positions[ti2 * 3]!,
-    positions[ti2 * 3 + 1]!,
-    positions[ti2 * 3 + 2]!,
-  );
-
-  const targetEdge1 = tv1.clone().sub(tv0);
-  const targetEdge2 = tv2.clone().sub(tv0);
-  const targetNormal = targetEdge1.cross(targetEdge2).normalize();
-
-  // Find all triangles with matching normal
-  const matchingTriangles: number[] = [];
-  const numTriangles = indices.length / 3;
-
-  for (let i = 0; i < numTriangles; i++) {
-    const i0 = indices[i * 3]!;
-    const i1 = indices[i * 3 + 1]!;
-    const i2 = indices[i * 3 + 2]!;
-
-    const v0 = new THREE.Vector3(
-      positions[i0 * 3]!,
-      positions[i0 * 3 + 1]!,
-      positions[i0 * 3 + 2]!,
-    );
-    const v1 = new THREE.Vector3(
-      positions[i1 * 3]!,
-      positions[i1 * 3 + 1]!,
-      positions[i1 * 3 + 2]!,
-    );
-    const v2 = new THREE.Vector3(
-      positions[i2 * 3]!,
-      positions[i2 * 3 + 1]!,
-      positions[i2 * 3 + 2]!,
-    );
-
-    const edge1 = v1.clone().sub(v0);
-    const edge2 = v2.clone().sub(v0);
-    const normal = edge1.cross(edge2).normalize();
-
-    // Check if normals match (dot product close to 1)
-    if (normal.dot(targetNormal) > 1 - NORMAL_TOLERANCE) {
-      matchingTriangles.push(i);
-    }
-  }
-
-  return matchingTriangles;
-}
-
-/** Build geometry for a subset of triangles */
-function buildFaceHighlightGeometry(
-  mesh: TriangleMesh,
-  triangleIndices: number[],
-): THREE.BufferGeometry {
-  const geo = new THREE.BufferGeometry();
-  const positions: number[] = [];
-
-  for (const triIdx of triangleIndices) {
-    const i0 = mesh.indices[triIdx * 3]!;
-    const i1 = mesh.indices[triIdx * 3 + 1]!;
-    const i2 = mesh.indices[triIdx * 3 + 2]!;
-
-    positions.push(
-      mesh.positions[i0 * 3]!,
-      mesh.positions[i0 * 3 + 1]!,
-      mesh.positions[i0 * 3 + 2]!,
-      mesh.positions[i1 * 3]!,
-      mesh.positions[i1 * 3 + 1]!,
-      mesh.positions[i1 * 3 + 2]!,
-      mesh.positions[i2 * 3]!,
-      mesh.positions[i2 * 3 + 1]!,
-      mesh.positions[i2 * 3 + 2]!,
-    );
-  }
-
-  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  geo.computeVertexNormals();
-  return geo;
-}
-
 interface SceneMeshProps {
   partInfo: PartInfo;
   mesh: TriangleMesh;
@@ -396,7 +357,6 @@ function computeFaceInfo(
   faceIndex: number,
   partId: string,
 ): FaceInfo {
-  // Get the hit triangle's normal (kernel space — buffer is unrotated)
   const i0 = mesh.indices[faceIndex * 3]!;
   const i1 = mesh.indices[faceIndex * 3 + 1]!;
   const i2 = mesh.indices[faceIndex * 3 + 2]!;
@@ -415,41 +375,21 @@ function computeFaceInfo(
     mesh.positions[i2 * 3 + 1]!,
     mesh.positions[i2 * 3 + 2]!,
   );
-  const refNormal = v1.clone().sub(v0).cross(v2.clone().sub(v0)).normalize();
-  const refOffset = refNormal.dot(v0); // signed distance of plane from origin
+  const refNormal = v1.sub(v0).cross(v2.sub(v0)).normalize();
 
-  // Walk every triangle, keep those coplanar with the hit triangle, and
-  // collect their unique vertices.
-  const PLANE_TOLERANCE = 0.01; // mm
+  // Reuse the cached coplanar-triangle finder so hovering across triangles of
+  // the same face stays O(1).
+  const coplanarTris = findCoplanarTriangles(mesh, faceIndex);
   const vertexMap = new Map<string, { x: number; y: number; z: number }>();
-  const triCount = mesh.indices.length / 3;
-  for (let t = 0; t < triCount; t++) {
-    const a = mesh.indices[t * 3]!;
-    const b = mesh.indices[t * 3 + 1]!;
-    const c = mesh.indices[t * 3 + 2]!;
-    const va = new THREE.Vector3(
-      mesh.positions[a * 3]!,
-      mesh.positions[a * 3 + 1]!,
-      mesh.positions[a * 3 + 2]!,
-    );
-    const vb = new THREE.Vector3(
-      mesh.positions[b * 3]!,
-      mesh.positions[b * 3 + 1]!,
-      mesh.positions[b * 3 + 2]!,
-    );
-    const vc = new THREE.Vector3(
-      mesh.positions[c * 3]!,
-      mesh.positions[c * 3 + 1]!,
-      mesh.positions[c * 3 + 2]!,
-    );
-    const triNormal = vb.clone().sub(va).cross(vc.clone().sub(va)).normalize();
-    if (triNormal.dot(refNormal) < 1 - NORMAL_TOLERANCE) continue;
-    if (Math.abs(refNormal.dot(va) - refOffset) > PLANE_TOLERANCE) continue;
-
-    for (const v of [va, vb, vc]) {
-      const key = `${v.x.toFixed(4)},${v.y.toFixed(4)},${v.z.toFixed(4)}`;
+  for (const t of coplanarTris) {
+    for (let corner = 0; corner < 3; corner++) {
+      const idx = mesh.indices[t * 3 + corner]! * 3;
+      const x = mesh.positions[idx]!;
+      const y = mesh.positions[idx + 1]!;
+      const z = mesh.positions[idx + 2]!;
+      const key = `${x.toFixed(4)},${y.toFixed(4)},${z.toFixed(4)}`;
       if (!vertexMap.has(key)) {
-        vertexMap.set(key, { x: v.x, y: v.y, z: v.z });
+        vertexMap.set(key, { x, y, z });
       }
     }
   }
@@ -490,7 +430,6 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
   const meshRef = useRef<THREE.Mesh>(null);
   const [geoReady, setGeoReady] = useState(false);
   const showWireframe = useUiStore((s) => s.showWireframe);
-  const isOrbiting = useUiStore((s) => s.isOrbiting);
   const invalidate = useThree((s) => s.invalidate);
   const materials = useDocumentStore((s) => s.document.materials);
   const importedEdgePositions = useExtractedEdges(
@@ -587,6 +526,7 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
       }
       geo.computeBoundingSphere();
       geo.computeBoundingBox();
+      buildGeometryBoundsTree(geo);
       setGeoReady(true);
       // Imperative buffer write under demand frameloop — kick a frame so the
       // imported mesh actually paints (see SceneMesh for the full rationale).
@@ -595,26 +535,12 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
 
     return () => {
       disposed = true;
+      geo.boundsTree = undefined;
       geo.dispose();
     };
   }, [mesh, invalidate]);
 
-  // Disable raycasting during orbit for performance
-  const originalRaycastRef = useRef<THREE.Mesh["raycast"] | null>(null);
-  useEffect(() => {
-    const m = meshRef.current;
-    if (!m) return;
-
-    if (!originalRaycastRef.current) {
-      originalRaycastRef.current = m.raycast.bind(m);
-    }
-
-    if (isOrbiting) {
-      m.raycast = () => {};
-    } else {
-      m.raycast = originalRaycastRef.current;
-    }
-  }, [isOrbiting]);
+  useMeshRaycast(meshRef, false);
 
   return (
     <mesh ref={meshRef} castShadow receiveShadow>
@@ -812,7 +738,7 @@ export const SceneMesh = memo(function SceneMesh({
   const showSelectionEdges =
     !ghosted &&
     !captureMode &&
-    (effectiveSelected || (isHovered && !faceSelectionMode));
+    (effectiveSelected || (!isOrbiting && isHovered && !faceSelectionMode));
 
   // Extract dihedral feature edges once on the worker pool (only when
   // selection/hover or wireframe is active) and reuse for smooth-body detection.
@@ -823,8 +749,17 @@ export const SceneMesh = memo(function SceneMesh({
     mesh,
     invalidate,
   );
+  const triCount = mesh.indices.length / 3;
   const isSmoothBody = edgePositions !== null && edgePositions.length === 0;
-  const allowOutlines = mesh.indices.length / 3 <= MAX_OUTLINES_TRIS;
+  const allowOutlines = triCount <= MAX_OUTLINES_TRIS;
+  // Latch <Outlines> per mesh once activated so hovering in/out or orbiting
+  // toggles `visible` instead of remounting and recomputing normals.
+  const [outlinesMesh, setOutlinesMesh] = useState<TriangleMesh | null>(null);
+  useEffect(() => {
+    if (showSelectionEdges && geoReady && isSmoothBody && allowOutlines && outlinesMesh !== mesh) {
+      setOutlinesMesh(mesh);
+    }
+  }, [showSelectionEdges, geoReady, isSmoothBody, allowOutlines, outlinesMesh, mesh]);
 
   useEffect(() => {
     setDraftName(partInfo.name);
@@ -877,6 +812,7 @@ export const SceneMesh = memo(function SceneMesh({
 
     geo.computeBoundingSphere();
     geo.computeBoundingBox();
+    buildGeometryBoundsTree(geo);
     setGeoReady(true);
 
     // The geometry buffers were just populated imperatively — R3F's
@@ -887,6 +823,7 @@ export const SceneMesh = memo(function SceneMesh({
     invalidate();
 
     return () => {
+      geo.boundsTree = undefined;
       geo.dispose();
     };
   }, [mesh, partInfo.name, invalidate, analyzeColors]);
@@ -959,8 +896,8 @@ export const SceneMesh = memo(function SceneMesh({
 
   const handleClick = useCallback(
     (e: ThreeEvent<MouseEvent>) => {
-      // Ignore the click that fires after a camera rotate/pan gesture.
-      if (viewportWasDrag()) return;
+      // Ignore clicks following a camera drag or while camera navigation is active.
+      if (viewportWasDrag() || isCameraNavigating()) return;
       // A click that lands on a transform-gizmo handle belongs to the gizmo,
       // even when a part mesh sits behind it.
       if (isDraggingGizmo || isGizmoHovered) return;
@@ -1039,47 +976,76 @@ export const SceneMesh = memo(function SceneMesh({
     ],
   );
 
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<{ faceIndex: number; point: THREE.Vector3 } | null>(null);
+  const pendingHoverPointRef = useRef(new THREE.Vector3());
+
+  const cancelPendingHover = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingHoverRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (isOrbiting) cancelPendingHover();
+  }, [isOrbiting, cancelPendingHover]);
+
+  useEffect(() => cancelPendingHover, [cancelPendingHover]);
+
   const handlePointerMove = useCallback(
     (e: ThreeEvent<PointerEvent>) => {
-      // Skip during orbit for performance; gizmo interactions win over hover.
-      if (isOrbiting || isDraggingGizmo || isGizmoHovered) return;
-      if (faceSelectionMode && e.faceIndex != null) {
-        e.stopPropagation();
-        const faceInfo = computeFaceInfo(mesh, e.faceIndex, partInfo.id);
-        setHoveredFace(faceInfo);
+      // Skip during camera navigation or gizmo interaction; gizmo wins over hover.
+      if (isOrbiting || isCameraNavigating() || isDraggingGizmo || isGizmoHovered) {
+        cancelPendingHover();
         return;
       }
-      // Outside face-selection mode, drive the unified hovered item via
-      // the sub-feature picker. The filter restricts what kinds get
-      // picked; "auto" prefers vertex > edge > face. Falls back to body.
-      if (e.faceIndex != null) {
-        e.stopPropagation();
+      if (e.faceIndex == null) return;
+      e.stopPropagation();
+
+      pendingHoverPointRef.current.copy(e.point);
+      pendingHoverRef.current = {
+        faceIndex: e.faceIndex,
+        point: pendingHoverPointRef.current,
+      };
+      if (hoverRafRef.current !== null) return;
+
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = null;
+        const pending = pendingHoverRef.current;
+        pendingHoverRef.current = null;
+        if (!pending) return;
+
+        const ui = useUiStore.getState();
+        if (isCameraNavigating() || ui.isOrbiting || ui.isDraggingGizmo || ui.isGizmoHovered) {
+          return;
+        }
+        if (useSketchStore.getState().faceSelectionMode) {
+          setHoveredFace(computeFaceInfo(mesh, pending.faceIndex, partInfo.id));
+          return;
+        }
         const item = pickSubFeature({
-          triIndex: e.faceIndex,
-          hitPoint: e.point,
+          triIndex: pending.faceIndex,
+          hitPoint: pending.point,
           mesh,
           partId: partInfo.id,
-          filter: selectionFilter,
+          filter: ui.selectionFilter,
           camera,
           viewport: viewportSize,
         });
-        if (item) {
-          setHoveredItem(item);
-        } else {
-          setHoveredItem({ kind: "part", id: partInfo.id });
-        }
-      }
+        setHoveredItem(item ?? { kind: "part", id: partInfo.id });
+      });
     },
     [
       isOrbiting,
       isDraggingGizmo,
       isGizmoHovered,
-      faceSelectionMode,
+      cancelPendingHover,
       mesh,
       partInfo.id,
       setHoveredFace,
       setHoveredItem,
-      selectionFilter,
       camera,
       viewportSize,
     ],
@@ -1087,8 +1053,8 @@ export const SceneMesh = memo(function SceneMesh({
 
   const handlePointerOver = useCallback(
     (e: ThreeEvent<PointerEvent>) => {
-      // Skip during orbit for performance; gizmo interactions win over hover.
-      if (isOrbiting || isDraggingGizmo || isGizmoHovered) return;
+      // Skip during camera navigation for performance; gizmo interactions win over hover.
+      if (isOrbiting || isCameraNavigating() || isDraggingGizmo || isGizmoHovered) return;
       e.stopPropagation();
       if (!faceSelectionMode) {
         setHoveredPartId(partInfo.id);
@@ -1098,35 +1064,17 @@ export const SceneMesh = memo(function SceneMesh({
   );
 
   const handlePointerOut = useCallback(() => {
-    // Skip during orbit for performance
-    if (isOrbiting) return;
+    cancelPendingHover();
+    // Skip during camera navigation for performance
+    if (isOrbiting || isCameraNavigating()) return;
     if (faceSelectionMode) {
       setHoveredFace(null);
     } else {
       setHoveredPartId(null);
     }
-  }, [isOrbiting, faceSelectionMode, setHoveredFace, setHoveredPartId]);
+  }, [cancelPendingHover, isOrbiting, faceSelectionMode, setHoveredFace, setHoveredPartId]);
 
-  // Store original raycast function and disable during orbit for performance
-  const originalRaycastRef = useRef<THREE.Mesh["raycast"] | null>(null);
-  useEffect(() => {
-    const m = meshRef.current;
-    if (!m) return;
-
-    // Store original raycast function on first mount
-    if (!originalRaycastRef.current) {
-      originalRaycastRef.current = m.raycast.bind(m);
-    }
-
-    if (isOrbiting || ghosted) {
-      // Disable raycasting during orbit, or while ghosted so pointer events
-      // pass through to the focused PCB's interaction plane.
-      m.raycast = () => {};
-    } else {
-      // Restore original raycast
-      m.raycast = originalRaycastRef.current;
-    }
-  }, [isOrbiting, ghosted]);
+  useMeshRaycast(meshRef, ghosted);
 
   return (
     <mesh
@@ -1174,11 +1122,12 @@ export const SceneMesh = memo(function SceneMesh({
           renderOrder={1}
         />
       )}
-      {showSelectionEdges && geoReady && isSmoothBody && allowOutlines && (
+      {geoReady && isSmoothBody && allowOutlines && outlinesMesh === mesh && (
         <Outlines
+          visible={showSelectionEdges}
           color={effectiveSelected ? SELECTION_EDGE_COLOR : HOVER_EDGE_COLOR}
           thickness={effectiveSelected ? 3 : 2}
-          angle={Math.PI}
+          angle={triCount > MAX_EXACT_OUTLINES_TRIS ? 0 : Math.PI}
           renderOrder={1}
         />
       )}

@@ -27,6 +27,7 @@ import {
   viewportPointerMove,
   viewportPointerUp,
   viewportWasDrag,
+  isCameraNavigating,
 } from "@/lib/viewport-drag";
 import { selectSketchSegmentsInScreenBox } from "@/lib/sketch-box-select";
 
@@ -91,7 +92,9 @@ function BoxSelectHandler({
       // a selection rectangle.
       if (e.pointerType !== "mouse") return;
 
-      // Do not start marquee box-select when pointer is over or dragging a 3D gizmo/handle.
+      // Do not start marquee box-select while navigating the camera or interacting
+      // with a 3D gizmo/handle.
+      if (isCameraNavigating()) return;
       const ui = useUiStore.getState();
       if (ui.isDraggingGizmo || ui.isGizmoHovered) return;
 

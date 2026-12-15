@@ -10,7 +10,12 @@ import {
   primeKernelWasm,
   type VcadFile,
 } from "@vcad/core";
-import { initializeGpu, initializeRayTracer, hasHelixSweep } from "@vcad/engine";
+import {
+  initializeGpu,
+  initializeRayTracer,
+  hasHelixSweep,
+  EvalTimeoutError,
+} from "@vcad/engine";
 import { registerSW } from "virtual:pwa-register";
 
 import { useBootStore } from "@/stores/boot-store";
@@ -84,11 +89,12 @@ async function runBootstrap(): Promise<void> {
   useBootStore.getState().setPhase("starting-engine");
   const wasmModule = await import("@vcad/kernel-wasm");
   initCrdt(wasmModule);
-  // Wait for the eval worker's WASM init to finish before promising eval.
-  // Without this, the splash flips to "Evaluating scene…" while the worker
-  // is actually still compiling kernel WASM — confusing if anything stalls.
-  // A failed worker init is non-fatal: evaluateAsync falls back to sync.
-  await engine.whenWorkerReady().catch(() => {});
+  // Wait for the eval worker's WASM init to finish before promising eval (bounded
+  // so a failed worker load never stalls forever on "Starting engine…").
+  await Promise.race([
+    engine.whenWorkerReady().catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+  ]);
 
   useBootStore.getState().setPhase("loading-document");
   applyDocumentData(await docDataReady);
@@ -437,15 +443,32 @@ async function initGpuStack(): Promise<void> {
   }
 }
 
+const INITIAL_EVAL_TIMEOUT_MS = 8_000;
+
 async function evaluateInitialScene(engine: Engine): Promise<void> {
   const doc = useDocumentStore.getState().document;
   if (doc.roots.length === 0) return;
   try {
     const scene = await engine.evaluateAsync(withParameters(doc), {
       skipClashDetection: true,
+      timeoutMs: INITIAL_EVAL_TIMEOUT_MS,
     });
     useEngineStore.getState().setScene(scene);
   } catch (e) {
+    if (e instanceof EvalTimeoutError) {
+      logger.warn("app", "Initial scene evaluation timed out; falling back to blank canvas");
+      clearLastOpenedDocId();
+      const fallbackId = newDocId();
+      useDocumentStore.getState().newDocument(fallbackId, "Untitled");
+      useEngineStore.getState().setScene({ parts: [], clashes: [] });
+      useNotificationStore
+        .getState()
+        .addToast(
+          "上次打开的场景计算超时，已为你安全打开空白画布（原文档仍保留在文档列表中）",
+          "warning",
+        );
+      return;
+    }
     useEngineStore.getState().setError(String(e));
   }
 }

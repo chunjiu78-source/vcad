@@ -75,9 +75,17 @@ import {
 } from "@/stores/camera-settings-store";
 import {
   matchScrollBinding,
+  matchMouseBinding,
   getModifiersFromEvent,
   getOrbitControlsMouseButtons,
 } from "@/lib/camera-controls";
+import {
+  setCameraOrbitActive,
+  setPointerCameraActive,
+  setCameraAnimationActive,
+  markCameraWheelActive,
+  isCameraNavigating,
+} from "@/lib/viewport-drag";
 import {
   distanceToOrthoZoom,
   orthoZoomToEquivDistance,
@@ -461,6 +469,23 @@ export function ViewportContent({
   // Stable ref for invalidate so wheel effect closure always has current value
   const invalidateRef = useRef(invalidate);
   invalidateRef.current = invalidate;
+  const controlSchemeRef = useRef(controlScheme);
+  controlSchemeRef.current = controlScheme;
+  const effectiveDeviceRef = useRef(effectiveDevice);
+  effectiveDeviceRef.current = effectiveDevice;
+
+  // Clear transient hover state when camera navigation starts so hovered
+  // highlights / cursor state never stay stuck or keep re-computing mid-move.
+  const clearViewportHoverState = useCallback(() => {
+    const ui = useUiStore.getState();
+    if (ui.hoveredItem !== null || ui.hoveredPartId !== null) {
+      ui.setHoveredItem(null);
+    }
+    const sketch = useSketchStore.getState();
+    if (sketch.hoveredFace !== null) {
+      sketch.setHoveredFace(null);
+    }
+  }, []);
 
   // Reusable objects to avoid GC pressure (wheel fires at 60+ Hz)
   const sphericalRef = useRef(new Spherical());
@@ -485,12 +510,20 @@ export function ViewportContent({
   const cancelCameraAnimation = useCallback(() => {
     if (!isAnimatingTargetRef.current) return;
     isAnimatingTargetRef.current = false;
+    setCameraAnimationActive(false);
     distanceGoalRef.current = null;
     zoomGoalRef.current = null;
     cameraPositionGoalRef.current = null;
     if (orbitRef.current) orbitRef.current.enabled = true;
     setIsCameraMoving(false);
   }, []);
+
+  const startCameraAnimation = useCallback(() => {
+    isAnimatingTargetRef.current = true;
+    setCameraAnimationActive(true);
+    clearViewportHoverState();
+    setIsCameraMoving(true);
+  }, [clearViewportHoverState]);
 
   // Build mapping from root index to instance ID (for assembly mode rendering with legacy parts)
   const rootIndexToInstanceId = useMemo(() => {
@@ -758,10 +791,9 @@ export function ViewportContent({
         distanceGoalRef.current = null;
         zoomGoalRef.current = null;
       }
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     }
-  }, [selectionInfo, isDraggingGizmo, camera]);
+  }, [selectionInfo, isDraggingGizmo, camera, startCameraAnimation]);
 
   // Smooth target and distance animation
   useFrame(() => {
@@ -827,6 +859,7 @@ export function ViewportContent({
       // Re-enable OrbitControls now that animation is complete
       if (orbitRef.current) orbitRef.current.enabled = true;
       isAnimatingTargetRef.current = false;
+      setCameraAnimationActive(false);
       distanceGoalRef.current = null;
       zoomGoalRef.current = null;
       cameraPositionGoalRef.current = null;
@@ -1197,6 +1230,11 @@ export function ViewportContent({
       const useTrackpadOrbit =
         controlScheme.trackpadOrbitEnabled && scrollDevice === "trackpad";
 
+      if (action !== "none") {
+        markCameraWheelActive();
+        clearViewportHoverState();
+      }
+
       switch (action) {
         case "zoom":
           performZoom(e, dx, dy);
@@ -1222,6 +1260,7 @@ export function ViewportContent({
     zoomBehavior,
     orbitMomentum,
     cancelCameraAnimation,
+    clearViewportHoverState,
   ]);
 
   // Disable raycasting and expensive effects during orbit for performance
@@ -1231,6 +1270,8 @@ export function ViewportContent({
     const domElement = controls.domElement;
 
     const handleStart = () => {
+      setCameraOrbitActive(true);
+      clearViewportHoverState();
       setOrbiting(true);
       setIsCameraMoving(true);
       // User took the wheel — drop out of Lock so we stop fighting for
@@ -1238,27 +1279,57 @@ export function ViewportContent({
       breakLockOnUserInput();
     };
     const handleEnd = () => {
+      setCameraOrbitActive(false);
       setOrbiting(false);
       setIsCameraMoving(false);
     };
     // Any mouse/touch press cancels an in-flight camera animation so user
     // drag takes over immediately (covers cases where OrbitControls is
     // disabled during snap/face animations and "start" wouldn't fire).
-    const handlePointerDown = () => {
+    // Also mark camera-button drags immediately in capture phase so mesh
+    // raycasting/hover never fires before OrbitControls dispatches "start".
+    const handlePointerDown = (e: PointerEvent) => {
       cancelCameraAnimation();
       breakLockOnUserInput();
+      if (e.pointerType === "mouse") {
+        const ui = useUiStore.getState();
+        if (!ui.isDraggingGizmo && !ui.isGizmoHovered) {
+          const action = matchMouseBinding(
+            controlSchemeRef.current.mouseBindings,
+            e.button,
+            getModifiersFromEvent(e),
+            effectiveDeviceRef.current,
+          );
+          if (e.button === 1 || e.button === 2 || action !== "none") {
+            setPointerCameraActive(true);
+            clearViewportHoverState();
+          }
+        }
+      }
+    };
+    const handlePointerDone = () => {
+      setPointerCameraActive(false);
     };
 
     controls.addEventListener("start", handleStart);
     controls.addEventListener("end", handleEnd);
-    domElement?.addEventListener("pointerdown", handlePointerDown);
+    domElement?.addEventListener("pointerdown", handlePointerDown, { capture: true });
+    window.addEventListener("pointerup", handlePointerDone);
+    window.addEventListener("pointercancel", handlePointerDone);
+    window.addEventListener("blur", handlePointerDone);
 
     return () => {
       controls.removeEventListener("start", handleStart);
       controls.removeEventListener("end", handleEnd);
-      domElement?.removeEventListener("pointerdown", handlePointerDown);
+      domElement?.removeEventListener("pointerdown", handlePointerDown, { capture: true });
+      window.removeEventListener("pointerup", handlePointerDone);
+      window.removeEventListener("pointercancel", handlePointerDone);
+      window.removeEventListener("blur", handlePointerDone);
+      setCameraOrbitActive(false);
+      setPointerCameraActive(false);
+      setCameraAnimationActive(false);
     };
-  }, [setOrbiting, cancelCameraAnimation]);
+  }, [setOrbiting, cancelCameraAnimation, clearViewportHoverState]);
 
   // Double-click on empty canvas: fit camera to the scene (same handler as
   // boot's auto-fit + the View → Fit menu). Was previously "reset to the
@@ -1297,6 +1368,7 @@ export function ViewportContent({
 
     const flush = () => {
       pending = false;
+      if (isCameraNavigating()) return;
       const e = lastEvent;
       if (!e) return;
       const rect = domElement.getBoundingClientRect();
@@ -1317,6 +1389,7 @@ export function ViewportContent({
     };
 
     const handlePointerMove = (e: PointerEvent) => {
+      if (isCameraNavigating()) return;
       lastEvent = e;
       if (pending) return;
       pending = true;
@@ -1415,8 +1488,7 @@ export function ViewportContent({
 
       // Disable OrbitControls during animation so it doesn't fight with our quaternion
       if (orbitRef.current) orbitRef.current.enabled = false;
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     };
 
     window.addEventListener(
@@ -1428,7 +1500,7 @@ export function ViewportContent({
         "vcad:face-selected",
         handleFaceSelected as EventListener,
       );
-  }, [camera]);
+  }, [camera, startCameraAnimation]);
 
   // Snap view: animate camera to predefined positions
   useEffect(() => {
@@ -1464,8 +1536,7 @@ export function ViewportContent({
 
       // Disable OrbitControls during animation
       if (orbitRef.current) orbitRef.current.enabled = false;
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     };
 
     window.addEventListener("vcad:snap-view", handleSnapView as EventListener);
@@ -1474,7 +1545,7 @@ export function ViewportContent({
         "vcad:snap-view",
         handleSnapView as EventListener,
       );
-  }, []);
+  }, [startCameraAnimation]);
 
   // Fit-sketch view: position the camera perpendicular to the sketch plane at
   // a distance that frames the sketch's U/V bounds in the current viewport.
@@ -1540,8 +1611,7 @@ export function ViewportContent({
       computeLevelQuaternion(cameraPos, targetGoalRef.current, goalQuatRef.current);
 
       if (orbitRef.current) orbitRef.current.enabled = false;
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     };
 
     window.addEventListener(
@@ -1553,7 +1623,7 @@ export function ViewportContent({
         "vcad:fit-sketch",
         handleFitSketch as EventListener,
       );
-  }, [camera, viewportAspect]);
+  }, [camera, viewportAspect, startCameraAnimation]);
 
   // Offscreen render from the AI's camera goal. The AI's `screenshot_viewport`
   // tool calls `window.__vcadCaptureAiCamera(goal)` to grab a frame from the
@@ -1748,13 +1818,12 @@ export function ViewportContent({
 
       // Disable OrbitControls during animation
       if (orbitRef.current) orbitRef.current.enabled = false;
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     };
 
     window.addEventListener("vcad:hero-view", handleHeroView);
     return () => window.removeEventListener("vcad:hero-view", handleHeroView);
-  }, []);
+  }, [startCameraAnimation]);
 
   // Pan camera target to a kernel-space point. Triggered by the StatusBar
   // cursor-coord chip when the user types a value and presses Enter. Keeps
@@ -1769,13 +1838,12 @@ export function ViewportContent({
       cameraPositionGoalRef.current = null;
       distanceGoalRef.current = null;
       if (orbitRef.current) orbitRef.current.enabled = false;
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     };
     window.addEventListener("vcad:focus-point", handler as EventListener);
     return () =>
       window.removeEventListener("vcad:focus-point", handler as EventListener);
-  }, []);
+  }, [startCameraAnimation]);
 
   // Animated camera-fit. Boot's auto-fit takes the snap path inside
   // useCameraControls so the user doesn't watch a sweep on every reload;
@@ -1829,12 +1897,11 @@ export function ViewportContent({
       distanceGoalRef.current = dist;
       computeLevelQuaternion(cameraPos, displayCenter, goalQuatRef.current);
       if (orbitRef.current) orbitRef.current.enabled = false;
-      isAnimatingTargetRef.current = true;
-      setIsCameraMoving(true);
+      startCameraAnimation();
     };
     window.addEventListener("vcad:camera-fit", handler);
     return () => window.removeEventListener("vcad:camera-fit", handler);
-  }, [camera]);
+  }, [camera, startCameraAnimation]);
 
   // Get effective scene settings
   const sceneSettings = useMemo(

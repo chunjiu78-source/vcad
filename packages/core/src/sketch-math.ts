@@ -537,6 +537,114 @@ export function buildCircle(
   return out;
 }
 
+export interface ChainedProfileResult {
+  segments: SketchSegment2D[];
+  closed: boolean;
+  maxGap: number;
+}
+
+function cloneSegmentWithEndpoints(
+  seg: SketchSegment2D,
+  start: Vec2,
+  end: Vec2,
+  reversed: boolean,
+): SketchSegment2D {
+  if (seg.type === "Arc") {
+    return {
+      type: "Arc",
+      start: { x: start.x, y: start.y },
+      end: { x: end.x, y: end.y },
+      center: { x: seg.center.x, y: seg.center.y },
+      ccw: reversed ? !seg.ccw : seg.ccw,
+    };
+  }
+  return {
+    type: "Line",
+    start: { x: start.x, y: start.y },
+    end: { x: end.x, y: end.y },
+  };
+}
+
+/**
+ * Reorder and reverse segments drawn in arbitrary order/direction into a
+ * head-to-tail closed loop compatible with `SketchProfile::new`.
+ */
+export function chainClosedProfileSegments(
+  segments: SketchSegment2D[],
+  tol = 1e-2,
+): ChainedProfileResult {
+  const valid = segments.filter(
+    (s) => Math.hypot(s.end.x - s.start.x, s.end.y - s.start.y) > 1e-9,
+  );
+  if (valid.length === 0) {
+    return { segments, closed: false, maxGap: Infinity };
+  }
+  if (valid.length === 1) {
+    const only = valid[0]!;
+    const gap = Math.hypot(only.end.x - only.start.x, only.end.y - only.start.y);
+    return { segments: valid, closed: false, maxGap: gap };
+  }
+
+  const used = new Array<boolean>(valid.length).fill(false);
+  const first = valid[0]!;
+  const ordered: SketchSegment2D[] = [
+    cloneSegmentWithEndpoints(first, first.start, first.end, false),
+  ];
+  used[0] = true;
+  let maxGap = 0;
+
+  for (let step = 1; step < valid.length; step++) {
+    const tail = ordered[ordered.length - 1]!.end;
+    let bestIdx = -1;
+    let bestRev = false;
+    let bestDist = Infinity;
+
+    for (let j = 0; j < valid.length; j++) {
+      if (used[j]) continue;
+      const cand = valid[j]!;
+      const dStart = Math.hypot(cand.start.x - tail.x, cand.start.y - tail.y);
+      if (dStart < bestDist) {
+        bestDist = dStart;
+        bestIdx = j;
+        bestRev = false;
+      }
+      const dEnd = Math.hypot(cand.end.x - tail.x, cand.end.y - tail.y);
+      if (dEnd < bestDist) {
+        bestDist = dEnd;
+        bestIdx = j;
+        bestRev = true;
+      }
+    }
+
+    if (bestIdx === -1 || bestDist > tol) {
+      return { segments, closed: false, maxGap: bestIdx === -1 ? Infinity : bestDist };
+    }
+
+    used[bestIdx] = true;
+    maxGap = Math.max(maxGap, bestDist);
+    const chosen = valid[bestIdx]!;
+    const nextEnd = bestRev ? chosen.start : chosen.end;
+    ordered.push(cloneSegmentWithEndpoints(chosen, tail, nextEnd, bestRev));
+  }
+
+  const head = ordered[0]!.start;
+  const last = ordered[ordered.length - 1]!;
+  const closeGap = Math.hypot(last.end.x - head.x, last.end.y - head.y);
+  const hasEnoughSegments =
+    ordered.length >= 3 || ordered.some((s) => s.type === "Arc");
+  if (!hasEnoughSegments || closeGap > tol) {
+    return { segments, closed: false, maxGap: closeGap };
+  }
+
+  ordered[ordered.length - 1] = cloneSegmentWithEndpoints(
+    last,
+    last.start,
+    head,
+    false,
+  );
+  return { segments: ordered, closed: true, maxGap: Math.max(maxGap, closeGap) };
+}
+
 export interface HelixSweepNormalizeOptions {
   /** Maximum effective profile vertex count after Rust arc tessellation. Default: 32. */
   maxVertices?: number;
