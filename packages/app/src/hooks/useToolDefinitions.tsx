@@ -44,6 +44,24 @@ import { Equals } from "@phosphor-icons/react/dist/ssr/Equals";
 import { GridFour } from "@phosphor-icons/react/dist/ssr/GridFour";
 import { Crosshair } from "@phosphor-icons/react/dist/ssr/Crosshair";
 import { Cursor } from "@phosphor-icons/react/dist/ssr/Cursor";
+import { ArrowsMerge } from "@phosphor-icons/react/dist/ssr/ArrowsMerge";
+import { Dot } from "@phosphor-icons/react/dist/ssr/Dot";
+import { CircleHalfTilt } from "@phosphor-icons/react/dist/ssr/CircleHalfTilt";
+import { CirclesThree } from "@phosphor-icons/react/dist/ssr/CirclesThree";
+import { Target } from "@phosphor-icons/react/dist/ssr/Target";
+import { PushPin } from "@phosphor-icons/react/dist/ssr/PushPin";
+import { ArrowsSplit } from "@phosphor-icons/react/dist/ssr/ArrowsSplit";
+import { CompassTool } from "@phosphor-icons/react/dist/ssr/CompassTool";
+import { CrosshairSimple } from "@phosphor-icons/react/dist/ssr/CrosshairSimple";
+import { ArrowsInLineHorizontal } from "@phosphor-icons/react/dist/ssr/ArrowsInLineHorizontal";
+import { FlipHorizontal } from "@phosphor-icons/react/dist/ssr/FlipHorizontal";
+import { ArrowsLeftRight } from "@phosphor-icons/react/dist/ssr/ArrowsLeftRight";
+import { ArrowsOutLineVertical } from "@phosphor-icons/react/dist/ssr/ArrowsOutLineVertical";
+import { Angle } from "@phosphor-icons/react/dist/ssr/Angle";
+import { Compass } from "@phosphor-icons/react/dist/ssr/Compass";
+import { ArrowsOutLineHorizontal } from "@phosphor-icons/react/dist/ssr/ArrowsOutLineHorizontal";
+import { ArrowsDownUp } from "@phosphor-icons/react/dist/ssr/ArrowsDownUp";
+import { CircleHalf } from "@phosphor-icons/react/dist/ssr/CircleHalf";
 
 import {
   useDocumentStore,
@@ -59,8 +77,12 @@ import {
   getPcbNodeIds,
   getNodePcb,
   defaultPendingOperation,
+  CONSTRAINT_SPECS,
+  ALL_CONSTRAINT_TOOLS,
+  isConstraintSelectionReady,
   t,
   tFmt,
+  type ActiveConstraintTool,
   type ToolbarTab,
   type PrimitiveKind,
   type BooleanType,
@@ -88,10 +110,42 @@ export type ToolIcon = ComponentType<{
   className?: string;
 }>;
 
+/** Optional visual group within the Sketch tab so geometric and dimensional constraints render in clean sections. */
+export type SketchToolGroup = "ops" | "draw" | "geom" | "dim" | "snap";
+
+const CONSTRAINT_ICONS: Record<ActiveConstraintTool, ToolIcon> = {
+  coincident: ArrowsMerge,
+  pointOnLine: Dot,
+  parallel: GitBranch,
+  perpendicular: GitBranch,
+  horizontal: ArrowsHorizontal,
+  vertical: ArrowsVertical,
+  tangent: CircleHalfTilt,
+  equal: Equals,
+  equalRadius: CirclesThree,
+  concentric: Target,
+  fixed: PushPin,
+  offsetCoincident: ArrowsSplit,
+  pointOnCircle: CompassTool,
+  lineThroughCenter: CrosshairSimple,
+  midpoint: ArrowsInLineHorizontal,
+  symmetric: FlipHorizontal,
+  distance: ArrowsLeftRight,
+  pointLineDistance: ArrowsOutLineVertical,
+  lineLineDistance: ArrowsOutLineVertical,
+  angle: Angle,
+  radius: Compass,
+  length: Ruler,
+  horizontalDistance: ArrowsOutLineHorizontal,
+  verticalDistance: ArrowsDownUp,
+  diameter: CircleHalf,
+};
+
 /** A single tool button, shared between desktop ToolPalette and MobileToolPalette. */
 export interface ToolDef {
   id: string;
   tab: ToolbarTab;
+  group?: SketchToolGroup;
   label: string;
   tooltip: string;
   icon: ToolIcon;
@@ -188,21 +242,21 @@ export function useToolDefinitions(): {
   const faceSelectionMode = useSketchStore((s) => s.faceSelectionMode);
   const sketchTool = useSketchStore((s) => s.tool);
   const sketchConstraintTool = useSketchStore((s) => s.constraintTool);
-  const sketchSegmentCount = useSketchStore((s) => s.segments.length);
+  const sketchSegments = useSketchStore((s) => s.segments);
+  const sketchSegmentCount = sketchSegments.length;
   const sketchConstraintCount = useSketchStore((s) => s.constraints.length);
   const sketchSelectedSegments = useSketchStore((s) => s.selectedSegments);
+  const sketchSelectedPoints = useSketchStore((s) => s.selectedPoints);
   const sketchPendingOp = useSketchStore((s) => s.pendingOperation);
   const sketchLoftMode = useSketchStore((s) => s.loftMode);
+  const sketchExternalRefMode = useSketchStore((s) => s.externalRefMode);
+  const setSketchExternalRefMode = useSketchStore((s) => s.setExternalRefMode);
   const setSketchTool = useSketchStore((s) => s.setTool);
   const setSketchConstraintTool = useSketchStore((s) => s.setConstraintTool);
   const sketchClearSelection = useSketchStore((s) => s.clearSelection);
   const sketchBeginOperation = useSketchStore((s) => s.beginOperation);
   const sketchSolve = useSketchStore((s) => s.solveSketch);
-  const sketchApplyHorizontal = useSketchStore((s) => s.applyHorizontal);
-  const sketchApplyVertical = useSketchStore((s) => s.applyVertical);
-  const sketchApplyParallel = useSketchStore((s) => s.applyParallel);
-  const sketchApplyPerpendicular = useSketchStore((s) => s.applyPerpendicular);
-  const sketchApplyEqual = useSketchStore((s) => s.applyEqual);
+  const sketchApplyActiveConstraint = useSketchStore((s) => s.applyActiveConstraint);
   const gridSnap = useUiStore((s) => s.gridSnap);
   const pointSnap = useUiStore((s) => s.pointSnap);
   const toggleGridSnap = useUiStore((s) => s.toggleGridSnap);
@@ -863,6 +917,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-extrude",
         tab: "sketch",
+        group: "ops",
         label: t("toolbar.tool.extrude"),
         tooltip: t("toolbar.tip.extrude"),
         icon: ArrowUp,
@@ -875,6 +930,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-revolve",
         tab: "sketch",
+        group: "ops",
         label: t("toolbar.tool.revolve"),
         tooltip: t("toolbar.tip.revolve"),
         icon: ArrowsClockwise,
@@ -886,6 +942,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-sweep",
         tab: "sketch",
+        group: "ops",
         label: t("toolbar.tool.sweep"),
         tooltip: t("toolbar.tip.sweep"),
         icon: Spiral,
@@ -897,6 +954,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-loft",
         tab: "sketch",
+        group: "ops",
         label: t("toolbar.tool.loft"),
         tooltip: t("toolbar.tip.loft"),
         icon: Stack,
@@ -911,6 +969,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-select",
         tab: "sketch",
+        group: "draw",
         label: t("toolbar.tool.select"),
         tooltip: t("toolbar.tip.select"),
         icon: Cursor,
@@ -925,6 +984,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-line",
         tab: "sketch",
+        group: "draw",
         label: t("toolbar.tool.line"),
         tooltip: t("toolbar.tip.line"),
         icon: LineSegment,
@@ -940,6 +1000,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-rectangle",
         tab: "sketch",
+        group: "draw",
         label: t("toolbar.tool.rect"),
         tooltip: t("toolbar.tip.rect"),
         icon: Rectangle,
@@ -955,6 +1016,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-circle",
         tab: "sketch",
+        group: "draw",
         label: t("toolbar.tool.circle"),
         tooltip: t("toolbar.tip.circle"),
         icon: Circle,
@@ -967,116 +1029,66 @@ export function useToolDefinitions(): {
           setSketchTool("circle");
         },
       },
+      {
+        id: "sketch-external-ref",
+        tab: "sketch",
+        group: "draw",
+        label: t("toolbar.tool.external_ref"),
+        tooltip: t("toolbar.tip.external_ref"),
+        icon: LinkSimple,
+        enabled: sketchActive && hasSceneParts,
+        active: sketchActive && sketchExternalRefMode,
+        iconColor: color("sketch"),
+        onClick: () => {
+          setSketchExternalRefMode(!sketchExternalRefMode);
+        },
+      },
     ];
 
     const sketchConstrain: ToolDef[] = [
-      {
-        id: "sketch-c-horizontal",
-        tab: "sketch",
-        label: t("toolbar.tool.horiz"),
-        tooltip: t("toolbar.tip.horiz"),
-        icon: ArrowsHorizontal,
-        enabled: sketchActive && sketchSegmentCount > 0,
-        active: sketchConstraintTool === "horizontal",
-        iconColor: color("sketch"),
-        onClick: () => {
-          if (sketchConstraintTool === "horizontal") {
-            if (sketchSelectedSegments.length === 1) sketchApplyHorizontal();
-            else sketchClearSelection();
-          } else {
-            setSketchConstraintTool("horizontal");
-          }
-        },
-      },
-      {
-        id: "sketch-c-vertical",
-        tab: "sketch",
-        label: t("toolbar.tool.vert"),
-        tooltip: t("toolbar.tip.vert"),
-        icon: ArrowsVertical,
-        enabled: sketchActive && sketchSegmentCount > 0,
-        active: sketchConstraintTool === "vertical",
-        iconColor: color("sketch"),
-        onClick: () => {
-          if (sketchConstraintTool === "vertical") {
-            if (sketchSelectedSegments.length === 1) sketchApplyVertical();
-            else sketchClearSelection();
-          } else {
-            setSketchConstraintTool("vertical");
-          }
-        },
-      },
-      {
-        id: "sketch-c-length",
-        tab: "sketch",
-        label: t("toolbar.tool.length"),
-        tooltip: t("toolbar.tip.length"),
-        icon: Ruler,
-        enabled: sketchActive && sketchSegmentCount > 0,
-        active: sketchConstraintTool === "length",
-        iconColor: color("sketch"),
-        onClick: () => {
-          if (sketchConstraintTool === "length") sketchClearSelection();
-          else setSketchConstraintTool("length");
-        },
-      },
-      {
-        id: "sketch-c-parallel",
-        tab: "sketch",
-        label: t("toolbar.tool.para"),
-        tooltip: t("toolbar.tip.para"),
-        icon: GitBranch,
-        enabled: sketchActive && sketchSegmentCount > 0,
-        active: sketchConstraintTool === "parallel",
-        iconColor: color("sketch"),
-        onClick: () => {
-          if (sketchConstraintTool === "parallel") {
-            if (sketchSelectedSegments.length === 2) sketchApplyParallel();
-            else sketchClearSelection();
-          } else {
-            setSketchConstraintTool("parallel");
-          }
-        },
-      },
-      {
-        id: "sketch-c-perp",
-        tab: "sketch",
-        label: t("toolbar.tool.perp"),
-        tooltip: t("toolbar.tip.perp"),
-        icon: GitBranch,
-        enabled: sketchActive && sketchSegmentCount > 0,
-        active: sketchConstraintTool === "perpendicular",
-        iconColor: color("sketch"),
-        onClick: () => {
-          if (sketchConstraintTool === "perpendicular") {
-            if (sketchSelectedSegments.length === 2) sketchApplyPerpendicular();
-            else sketchClearSelection();
-          } else {
-            setSketchConstraintTool("perpendicular");
-          }
-        },
-      },
-      {
-        id: "sketch-c-equal",
-        tab: "sketch",
-        label: t("toolbar.tool.equal"),
-        tooltip: t("toolbar.tip.equal"),
-        icon: Equals,
-        enabled: sketchActive && sketchSegmentCount > 0,
-        active: sketchConstraintTool === "equal",
-        iconColor: color("sketch"),
-        onClick: () => {
-          if (sketchConstraintTool === "equal") {
-            if (sketchSelectedSegments.length === 2) sketchApplyEqual();
-            else sketchClearSelection();
-          } else {
-            setSketchConstraintTool("equal");
-          }
-        },
-      },
+      ...ALL_CONSTRAINT_TOOLS.map((toolKey): ToolDef => {
+        const spec = CONSTRAINT_SPECS[toolKey];
+        const Icon = CONSTRAINT_ICONS[toolKey];
+        return {
+          id: `sketch-c-${toolKey}`,
+          tab: "sketch",
+          group: spec.category === "geometric" ? "geom" : "dim",
+          label: t(spec.labelKey as Parameters<typeof t>[0]),
+          tooltip: t(spec.tipKey as Parameters<typeof t>[0]),
+          icon: Icon,
+          enabled: sketchActive && sketchSegmentCount > 0,
+          active: sketchConstraintTool === toolKey,
+          iconColor: color("sketch"),
+          onClick: () => {
+            const ready = isConstraintSelectionReady(
+              toolKey,
+              sketchSegments,
+              sketchSelectedPoints,
+              sketchSelectedSegments,
+            );
+            if (sketchConstraintTool === toolKey) {
+              if (ready && spec.paramFields.length === 0) {
+                sketchApplyActiveConstraint();
+              } else {
+                sketchClearSelection();
+              }
+              return;
+            }
+            if (ready) {
+              useSketchStore.setState({ constraintTool: toolKey });
+              if (spec.paramFields.length === 0) {
+                sketchApplyActiveConstraint();
+              }
+              return;
+            }
+            setSketchConstraintTool(toolKey);
+          },
+        };
+      }),
       {
         id: "sketch-solve",
         tab: "sketch",
+        group: "snap",
         label: t("toolbar.tool.solve"),
         tooltip: t("toolbar.tip.solve"),
         icon: Play,
@@ -1090,6 +1102,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-snap-grid",
         tab: "sketch",
+        group: "snap",
         label: t("toolbar.tool.grid"),
         tooltip: t("toolbar.tip.grid"),
         icon: GridFour,
@@ -1102,6 +1115,7 @@ export function useToolDefinitions(): {
       {
         id: "sketch-snap-point",
         tab: "sketch",
+        group: "snap",
         label: t("toolbar.tool.point"),
         tooltip: t("toolbar.tip.point"),
         icon: Crosshair,
@@ -1174,9 +1188,11 @@ export function useToolDefinitions(): {
     buildTooltip,
     sketchTool,
     sketchConstraintTool,
+    sketchSegments,
     sketchSegmentCount,
     sketchConstraintCount,
     sketchSelectedSegments,
+    sketchSelectedPoints,
     sketchPendingOp,
     sketchLoftMode,
     setSketchTool,
@@ -1184,11 +1200,7 @@ export function useToolDefinitions(): {
     sketchClearSelection,
     sketchBeginOperation,
     sketchSolve,
-    sketchApplyHorizontal,
-    sketchApplyVertical,
-    sketchApplyParallel,
-    sketchApplyPerpendicular,
-    sketchApplyEqual,
+    sketchApplyActiveConstraint,
     gridSnap,
     pointSnap,
     toggleGridSnap,

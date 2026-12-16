@@ -1,9 +1,22 @@
 import { create } from "zustand";
 import type { Vec2, Vec3, SketchSegment2D, SketchConstraint, EntityRef } from "@vcad/ir";
-import type { SketchPlane, SketchState, ConstraintTool, ConstraintStatus, FaceInfo } from "../types.js";
+import type {
+  SketchPlane,
+  SketchState,
+  ConstraintTool,
+  ConstraintStatus,
+  FaceInfo,
+  SketchFaceAttachment,
+  SketchExternalRef,
+} from "../types.js";
 import { computePlaneFromFace, getSketchPlaneDirections } from "../types.js";
-import { getKernelWasm, getKernelWasmSync } from "../wasm-singleton.js";
-import { buildRectangle, buildCircle } from "../sketch-math.js";
+import { getKernelWasmSync } from "../wasm-singleton.js";
+import { buildRectangle, buildCircle, entityRefEquals } from "../sketch-math.js";
+import {
+  splitSelectedSegmentsByKind,
+  withUpdatedConstraintParams,
+} from "../sketch-constraints-meta.js";
+import { solveSketchSegmentsJS, isWasmSupportedConstraint } from "../sketch-solver.js";
 
 /** A saved profile snapshot for loft operations */
 export interface ProfileSnapshot {
@@ -39,6 +52,9 @@ interface SketchSnapshot {
   constraints: SketchConstraint[];
   points: Vec2[];
   selectedSegments: number[];
+  selectedPoints: EntityRef[];
+  referenceSegmentIndices: number[];
+  externalRefs: SketchExternalRef[];
   solved: boolean;
   constraintStatus: ConstraintStatus;
 }
@@ -74,14 +90,31 @@ export interface SketchStore extends SketchState {
   /** Part ID being re-edited when editing an existing Extrude/Revolve/Sweep sketch. */
   editingPartId: string | null;
 
+  // Associative binding state
+  /** Segment indices that are projected external 3D references (excluded from solid profile). */
+  referenceSegmentIndices: number[];
+  /** Metadata for external 3D references paired in order with `referenceSegmentIndices`. */
+  externalRefs: SketchExternalRef[];
+  /** Face attachment when sketch was created on an existing 3D solid face. */
+  pendingFaceAttachment: SketchFaceAttachment | null;
+  /** Whether clicking 3D geometry in the viewport projects an external reference. */
+  externalRefMode: boolean;
+
   // Actions
   undoSketch: () => void;
   redoSketch: () => void;
   validateState: () => boolean; // Returns true if state was fixed
   enterFaceSelectionMode: () => void;
   setHoveredFace: (face: FaceInfo | null) => void;
-  selectFace: (face: FaceInfo) => void;
+  selectFace: (face: FaceInfo, attachment?: SketchFaceAttachment | null) => void;
   cancelFaceSelection: () => void;
+  setPendingFaceAttachment: (attachment: SketchFaceAttachment | null) => void;
+  setExternalRefMode: (enabled: boolean) => void;
+  addExternalReference: (
+    ref: SketchExternalRef,
+    segment: SketchSegment2D,
+    opts?: { keepTool?: boolean; selectAs?: "point" | "line" },
+  ) => number;
   enterSketchMode: (plane: SketchPlane, origin?: Vec3, flipped?: boolean) => void;
   /** Enter sketch mode pre-populated with an existing feature's sketch for re-editing. */
   enterSketchEdit: (
@@ -91,6 +124,11 @@ export interface SketchStore extends SketchState {
     segments: SketchSegment2D[],
     pendingOp: PendingOperation,
     constraints?: SketchConstraint[],
+    opts?: {
+      referenceSegmentIndices?: number[];
+      externalRefs?: SketchExternalRef[];
+      faceAttachment?: SketchFaceAttachment | null;
+    },
   ) => void;
   exitSketchMode: () => SketchExitStatus;
   requestExit: () => boolean; // Returns true if immediate exit, false if needs confirmation
@@ -113,13 +151,17 @@ export interface SketchStore extends SketchState {
   // Constraint actions
   setConstraintTool: (tool: ConstraintTool) => void;
   toggleSegmentSelection: (index: number) => void;
+  togglePointSelection: (ref: EntityRef) => void;
   /** Set or append selected segment indices. */
   selectSegments: (indices: number[], additive?: boolean) => void;
+  selectPoints: (refs: EntityRef[], additive?: boolean) => void;
   clearSelection: () => void;
   addConstraint: (constraint: SketchConstraint) => void;
+  updateConstraintParams: (index: number, values: Record<string, number>) => boolean;
   removeConstraint: (index: number) => void;
   solveSketch: () => void;
-  // Apply specific constraints
+  // Apply constraints
+  applyActiveConstraint: (params?: Record<string, number>) => boolean;
   applyHorizontal: () => void;
   applyVertical: () => void;
   applyDistance: (distance: number) => void;
@@ -192,10 +234,11 @@ function pointsClose(a: Vec2, b: Vec2, tolerance = 1e-4): boolean {
  * Append implicit `Coincident` constraints for touching segment endpoints so
  * solving orientation/length constraints keeps closed contours connected.
  */
-function withImplicitCornerCoincidences(
+export function withImplicitCornerCoincidences(
   segments: SketchSegment2D[],
   constraints: SketchConstraint[],
   tolerance = 1e-4,
+  skipSegmentIndices: readonly number[] = [],
 ): SketchConstraint[] {
   type EndpointEntry = {
     segIndex: number;
@@ -203,8 +246,10 @@ function withImplicitCornerCoincidences(
     ref: { type: "LineStart" | "LineEnd" | "ArcStart" | "ArcEnd"; index: number };
   };
 
+  const skipSet = new Set(skipSegmentIndices);
   const endpoints: EndpointEntry[] = [];
   for (let i = 0; i < segments.length; i++) {
+    if (skipSet.has(i)) continue;
     const seg = segments[i]!;
     if (seg.type === "Line") {
       endpoints.push({ segIndex: i, pos: seg.start, ref: { type: "LineStart", index: i } });
@@ -218,7 +263,7 @@ function withImplicitCornerCoincidences(
   const refKey = (r: { type: string; index?: number }) => `${r.type}:${r.index ?? -1}`;
   const existingPairs = new Set<string>();
   for (const c of constraints) {
-    if (c.type === "Coincident") {
+    if (c.type === "Coincident" || c.type === "OffsetCoincident") {
       const a = refKey(c.pointA);
       const b = refKey(c.pointB);
       existingPairs.add(`${a}|${b}`);
@@ -319,6 +364,7 @@ export function remapConstraintsAfterSegmentRemoval(
       case "Parallel":
       case "Perpendicular":
       case "EqualLength":
+      case "LineLineDistance":
       case "Angle": {
         const lineA = indexMap.get(c.lineA);
         const lineB = indexMap.get(c.lineB);
@@ -327,16 +373,76 @@ export function remapConstraintsAfterSegmentRemoval(
         }
         break;
       }
-      case "Radius": {
+      case "Radius":
+      case "Diameter": {
         const circle = indexMap.get(c.circle);
         if (circle !== undefined) out.push({ ...c, circle });
         break;
       }
+      case "EqualRadius":
+      case "Concentric": {
+        const circleA = indexMap.get(c.circleA);
+        const circleB = indexMap.get(c.circleB);
+        if (circleA !== undefined && circleB !== undefined) {
+          out.push({ ...c, circleA, circleB });
+        }
+        break;
+      }
+      case "Tangent": {
+        const line = indexMap.get(c.line);
+        const curve = indexMap.get(c.curve);
+        const atPoint = c.atPoint ? remapEntityRef(c.atPoint, indexMap) ?? undefined : undefined;
+        if (line !== undefined && curve !== undefined) {
+          out.push({ ...c, line, curve, ...(atPoint ? { atPoint } : {}) });
+        }
+        break;
+      }
+      case "LineThroughCenter": {
+        const line = indexMap.get(c.line);
+        const circle = indexMap.get(c.circle);
+        if (line !== undefined && circle !== undefined) {
+          out.push({ ...c, line, circle });
+        }
+        break;
+      }
       case "Coincident":
+      case "OffsetCoincident":
       case "Distance": {
         const pointA = remapEntityRef(c.pointA, indexMap);
         const pointB = remapEntityRef(c.pointB, indexMap);
         if (pointA && pointB) out.push({ ...c, pointA, pointB });
+        break;
+      }
+      case "Symmetric": {
+        const pointA = remapEntityRef(c.pointA, indexMap);
+        const pointB = remapEntityRef(c.pointB, indexMap);
+        const axis = indexMap.get(c.axis);
+        if (pointA && pointB && axis !== undefined) {
+          out.push({ ...c, pointA, pointB, axis });
+        }
+        break;
+      }
+      case "PointOnLine":
+      case "Midpoint":
+      case "PointLineDistance": {
+        const point = remapEntityRef(c.point, indexMap);
+        const line = indexMap.get(c.line);
+        if (point && line !== undefined) out.push({ ...c, point, line });
+        break;
+      }
+      case "PointOnCircle": {
+        const point = remapEntityRef(c.point, indexMap);
+        const circle = indexMap.get(c.circle);
+        if (point && circle !== undefined) out.push({ ...c, point, circle });
+        break;
+      }
+      case "HorizontalDistance":
+      case "VerticalDistance": {
+        const point = remapEntityRef(c.point, indexMap);
+        const pointB = c.pointB ? remapEntityRef(c.pointB, indexMap) : undefined;
+        if (point && (!c.pointB || pointB)) {
+          out.push({ ...c, point, ...(pointB ? { pointB } : {}) });
+        }
         break;
       }
       case "Fixed": {
@@ -356,6 +462,9 @@ function snapshot(s: SketchStore): SketchSnapshot {
     constraints: [...s.constraints],
     points: [...s.points],
     selectedSegments: [...s.selectedSegments],
+    selectedPoints: [...s.selectedPoints],
+    referenceSegmentIndices: [...s.referenceSegmentIndices],
+    externalRefs: [...s.externalRefs],
     solved: s.solved,
     constraintStatus: s.constraintStatus,
   };
@@ -380,6 +489,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
   constraintTool: "none",
   points: [],
   selectedSegments: [],
+  selectedPoints: [],
   solved: true,
   constraintStatus: "under",
   loftMode: false,
@@ -396,6 +506,10 @@ export const useSketchStore = create<SketchStore>((set, get) => {
   selectedConstraintIndex: null,
   pendingOperation: null,
   editingPartId: null,
+  referenceSegmentIndices: [],
+  externalRefs: [],
+  pendingFaceAttachment: null,
+  externalRefMode: false,
 
   undoSketch: () => {
     const state = get();
@@ -408,6 +522,9 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       constraints: prev.constraints,
       points: prev.points,
       selectedSegments: prev.selectedSegments,
+      selectedPoints: prev.selectedPoints,
+      referenceSegmentIndices: prev.referenceSegmentIndices,
+      externalRefs: prev.externalRefs,
       solved: prev.solved,
       constraintStatus: prev.constraintStatus,
       history: newHistory,
@@ -426,6 +543,9 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       constraints: next.constraints,
       points: next.points,
       selectedSegments: next.selectedSegments,
+      selectedPoints: next.selectedPoints,
+      referenceSegmentIndices: next.referenceSegmentIndices,
+      externalRefs: next.externalRefs,
       solved: next.solved,
       constraintStatus: next.constraintStatus,
       history: newHistory,
@@ -470,7 +590,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     set({ hoveredFace: face });
   },
 
-  selectFace: (face) => {
+  selectFace: (face, attachment = null) => {
     const plane = computePlaneFromFace(face);
     set({
       faceSelectionMode: false,
@@ -486,6 +606,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       constraintTool: "none",
       points: [],
       selectedSegments: [],
+      selectedPoints: [],
       solved: true,
       constraintStatus: "under",
       loftMode: false,
@@ -494,6 +615,10 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       history: [],
       future: [],
       editingPartId: null,
+      referenceSegmentIndices: [],
+      externalRefs: [],
+      pendingFaceAttachment: attachment,
+      externalRefMode: false,
     });
 
     // Dispatch event to trigger camera swing to face the plane. Pass the
@@ -510,6 +635,68 @@ export const useSketchStore = create<SketchStore>((set, get) => {
         })
       );
     }
+  },
+
+  setPendingFaceAttachment: (attachment) => {
+    set({ pendingFaceAttachment: attachment });
+  },
+
+  setExternalRefMode: (enabled) => {
+    set({
+      externalRefMode: enabled,
+      ...(enabled ? { tool: "select", constraintTool: "none", points: [] } : {}),
+    });
+  },
+
+  addExternalReference: (ref, segment, opts) => {
+    const state = get();
+    const closeV = (a: Vec3, b: Vec3) =>
+      Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 1e-4;
+    let targetIdx = -1;
+    for (let k = 0; k < state.externalRefs.length; k++) {
+      const existing = state.externalRefs[k]!;
+      const segIdx = state.referenceSegmentIndices[k];
+      if (
+        segIdx !== undefined &&
+        existing.targetPartId === ref.targetPartId &&
+        existing.kind === ref.kind &&
+        ((closeV(existing.localStart, ref.localStart) &&
+          closeV(existing.localEnd, ref.localEnd)) ||
+          (closeV(existing.localStart, ref.localEnd) &&
+            closeV(existing.localEnd, ref.localStart)))
+      ) {
+        targetIdx = segIdx;
+        break;
+      }
+    }
+
+    const applySelectionAndMode = (idx: number) => {
+      if (opts?.selectAs === "point") {
+        get().togglePointSelection({ type: "LineStart", index: idx });
+      } else if (opts?.selectAs === "line") {
+        get().toggleSegmentSelection(idx);
+      } else if (!opts?.keepTool) {
+        set({ selectedSegments: [idx] });
+      }
+      if (!opts?.keepTool) {
+        set({ externalRefMode: false, tool: "select" });
+      }
+    };
+
+    if (targetIdx >= 0) {
+      applySelectionAndMode(targetIdx);
+      return targetIdx;
+    }
+
+    pushHistory();
+    const newIndex = state.segments.length;
+    set({
+      segments: [...state.segments, segment],
+      referenceSegmentIndices: [...state.referenceSegmentIndices, newIndex],
+      externalRefs: [...state.externalRefs, ref],
+    });
+    applySelectionAndMode(newIndex);
+    return newIndex;
   },
 
   cancelFaceSelection: () => {
@@ -532,6 +719,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       constraintTool: "none",
       points: [],
       selectedSegments: [],
+      selectedPoints: [],
       solved: true,
       constraintStatus: "under",
       loftMode: false,
@@ -544,6 +732,10 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       selectedFace: null,
       selectedConstraintIndex: null,
       editingPartId: null,
+      referenceSegmentIndices: [],
+      externalRefs: [],
+      pendingFaceAttachment: null,
+      externalRefMode: false,
       // pendingOperation deliberately NOT reset here — operations-as-entry
       // sets it before calling enterSketchMode and we want it preserved
       // through the sketch open. exitSketchMode handles the cleanup.
@@ -564,7 +756,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     }
   },
 
-  enterSketchEdit: (partId, plane, origin, segments, pendingOp, constraints = []) => {
+  enterSketchEdit: (partId, plane, origin, segments, pendingOp, constraints = [], opts) => {
     const clonedSegments = segments.map((seg) =>
       seg.type === "Line"
         ? { type: "Line" as const, start: { ...seg.start }, end: { ...seg.end } }
@@ -587,6 +779,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       constraintTool: "none",
       points: [],
       selectedSegments: [],
+      selectedPoints: [],
       solved: true,
       constraintStatus: computeConstraintStatus(
         clonedSegments.length > 0,
@@ -604,6 +797,10 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       selectedConstraintIndex: null,
       pendingOperation: { ...pendingOp },
       editingPartId: partId,
+      referenceSegmentIndices: [...(opts?.referenceSegmentIndices ?? [])],
+      externalRefs: [...(opts?.externalRefs ?? [])],
+      pendingFaceAttachment: opts?.faceAttachment ?? null,
+      externalRefMode: false,
     });
 
     if (typeof window !== "undefined") {
@@ -622,6 +819,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     set({
       active: false,
       points: [],
+      selectedSegments: [],
+      selectedPoints: [],
       loftMode: false,
       profiles: [],
       pendingExit: false,
@@ -633,6 +832,10 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       selectedConstraintIndex: null,
       pendingOperation: null,
       editingPartId: null,
+      referenceSegmentIndices: [],
+      externalRefs: [],
+      pendingFaceAttachment: null,
+      externalRefMode: false,
     });
     return hasSegments ? "has_segments" : "empty";
   },
@@ -659,7 +862,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
   },
 
   setTool: (tool) => {
-    set({ tool, constraintTool: "none", points: [] });
+    set({ tool, constraintTool: "none", points: [], selectedPoints: [] });
   },
 
   cancelActiveTool: () => {
@@ -674,6 +877,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
         tool: "select",
         constraintTool: "none",
         points: [],
+        selectedPoints: [],
       });
       return true;
     }
@@ -762,7 +966,10 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       points: [],
       constraints: [],
       selectedSegments: [],
+      selectedPoints: [],
       selectedConstraintIndex: null,
+      referenceSegmentIndices: [],
+      externalRefs: [],
       solved: true,
       constraintStatus: "under",
     });
@@ -793,12 +1000,24 @@ export const useSketchStore = create<SketchStore>((set, get) => {
         newSelected.push(mapped);
       }
     }
+    const newRefIndices: number[] = [];
+    const newExternalRefs: SketchExternalRef[] = [];
+    for (let rIdx = 0; rIdx < state.referenceSegmentIndices.length; rIdx++) {
+      const mapped = indexMap.get(state.referenceSegmentIndices[rIdx]!);
+      if (mapped !== undefined) {
+        newRefIndices.push(mapped);
+        const refMeta = state.externalRefs[rIdx];
+        if (refMeta) newExternalRefs.push(refMeta);
+      }
+    }
     const nextSolved = newConstraints.length === 0 ? true : state.solved;
 
     set({
       segments: newSegments,
       constraints: newConstraints,
       selectedSegments: newSelected,
+      referenceSegmentIndices: newRefIndices,
+      externalRefs: newExternalRefs,
       selectedConstraintIndex: null,
       solved: nextSolved,
       constraintStatus: computeConstraintStatus(
@@ -837,7 +1056,7 @@ export const useSketchStore = create<SketchStore>((set, get) => {
 
   // Constraint actions
   setConstraintTool: (tool) => {
-    set({ constraintTool: tool, selectedSegments: [] });
+    set({ constraintTool: tool, selectedSegments: [], selectedPoints: [] });
   },
 
   toggleSegmentSelection: (index) => {
@@ -846,6 +1065,16 @@ export const useSketchStore = create<SketchStore>((set, get) => {
         ? s.selectedSegments.filter((i) => i !== index)
         : [...s.selectedSegments, index];
       return { selectedSegments: selected };
+    });
+  },
+
+  togglePointSelection: (ref) => {
+    set((s) => {
+      const exists = s.selectedPoints.some((p) => entityRefEquals(p, ref));
+      const selectedPoints = exists
+        ? s.selectedPoints.filter((p) => !entityRefEquals(p, ref))
+        : [...s.selectedPoints, ref];
+      return { selectedPoints };
     });
   },
 
@@ -863,8 +1092,29 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     });
   },
 
+  selectPoints: (refs, additive = false) => {
+    set((s) => {
+      if (!additive) {
+        const deduped: EntityRef[] = [];
+        for (const r of refs) {
+          if (!deduped.some((existing) => entityRefEquals(existing, r))) {
+            deduped.push(r);
+          }
+        }
+        return { selectedPoints: deduped };
+      }
+      const merged = [...s.selectedPoints];
+      for (const r of refs) {
+        if (!merged.some((existing) => entityRefEquals(existing, r))) {
+          merged.push(r);
+        }
+      }
+      return { selectedPoints: merged };
+    });
+  },
+
   clearSelection: () => {
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
   },
 
   addConstraint: (constraint) => {
@@ -877,6 +1127,24 @@ export const useSketchStore = create<SketchStore>((set, get) => {
         constraintStatus: computeConstraintStatus(s.segments.length > 0, newConstraints, false),
       };
     });
+  },
+
+  updateConstraintParams: (index, values) => {
+    const state = get();
+    const existing = state.constraints[index];
+    if (!existing) return false;
+    const nextConstraint = withUpdatedConstraintParams(existing, values);
+    pushHistory();
+    set((s) => {
+      const nextConstraints = s.constraints.map((c, i) => (i === index ? nextConstraint : c));
+      return {
+        constraints: nextConstraints,
+        solved: false,
+        constraintStatus: computeConstraintStatus(s.segments.length > 0, nextConstraints, false),
+      };
+    });
+    get().solveSketch();
+    return true;
   },
 
   removeConstraint: (index) => {
@@ -898,44 +1166,50 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       return;
     }
 
-    // Delegate to the kernel's Levenberg-Marquardt solver via WASM.
-    // The TUI and the web app share the same `SketchSession` implementation
-    // in `vcad-kernel-constraints`, so both frontends get the same 15
-    // constraint types and the same numerical behavior.
+    const solverConstraints = withImplicitCornerCoincidences(
+      state.segments,
+      state.constraints,
+      1e-4,
+      state.referenceSegmentIndices,
+    );
+
+    const needsJsSolver =
+      state.referenceSegmentIndices.length > 0 ||
+      state.constraints.some(
+        (c) => !isWasmSupportedConstraint(c) || c.type === "Radius",
+      );
+
+    if (needsJsSolver) {
+      const result = solveSketchSegmentsJS(state.segments, solverConstraints, {
+        pinnedSegmentIndices: state.referenceSegmentIndices,
+      });
+      pushHistory();
+      set({
+        segments: result.segments,
+        solved: result.converged,
+        constraintStatus: result.converged ? "solved" : "error",
+      });
+      return;
+    }
+
+    // Delegate the core wire constraints to the kernel's Levenberg-Marquardt
+    // solver via WASM when available.
     const wasm = getKernelWasmSync() as unknown as {
       solveSketchSegments?: (segments: string, constraints: string) => string;
     } | null;
 
     if (!wasm || typeof wasm.solveSketchSegments !== "function") {
-      // WASM not hydrated yet (e.g. during boot, or in tests) — no solve
-      // actually ran, so report "pending" rather than lying with "solved",
-      // and re-run automatically once the kernel module is available.
-      set({ solved: false, constraintStatus: "pending" });
-      getKernelWasm()
-        .then(() => {
-          const s = get();
-          if (!s.active || s.constraintStatus !== "pending") return;
-          try {
-            s.solveSketch();
-          } catch (err) {
-            // The retry itself blew up. Surface it rather than leaving the
-            // sketch parked in "pending" forever with no visible reason.
-            console.warn("[sketch] solver error after hydration:", err);
-            set({ solved: false, constraintStatus: "error" });
-          }
-        })
-        .catch(() => {
-          // Kernel never hydrated (headless/tests) — stay pending. Nothing
-          // was solved and nothing is coming, which "pending" says honestly.
-        });
+      const result = solveSketchSegmentsJS(state.segments, solverConstraints);
+      pushHistory();
+      set({
+        segments: result.segments,
+        solved: result.converged,
+        constraintStatus: result.converged ? "solved" : "error",
+      });
       return;
     }
 
     try {
-      const solverConstraints = withImplicitCornerCoincidences(
-        state.segments,
-        state.constraints,
-      );
       const resultJson = wasm.solveSketchSegments(
         JSON.stringify(state.segments),
         JSON.stringify(solverConstraints),
@@ -959,6 +1233,210 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     }
   },
 
+  applyActiveConstraint: (params = {}) => {
+    const state = get();
+    const tool = state.constraintTool;
+    if (tool === "none") return false;
+    const { lines, circles } = splitSelectedSegmentsByKind(
+      state.segments,
+      state.selectedSegments,
+    );
+    const pts = state.selectedPoints;
+
+    let constraint: SketchConstraint | null = null;
+    switch (tool) {
+      case "coincident":
+        if (pts.length === 2) {
+          constraint = { type: "Coincident", pointA: pts[0]!, pointB: pts[1]! };
+        }
+        break;
+      case "pointOnLine":
+        if (pts.length === 1 && lines.length === 1) {
+          constraint = { type: "PointOnLine", point: pts[0]!, line: lines[0]! };
+        }
+        break;
+      case "parallel":
+        if (lines.length === 2) {
+          constraint = { type: "Parallel", lineA: lines[0]!, lineB: lines[1]! };
+        }
+        break;
+      case "perpendicular":
+        if (lines.length === 2) {
+          constraint = { type: "Perpendicular", lineA: lines[0]!, lineB: lines[1]! };
+        }
+        break;
+      case "horizontal":
+        if (lines.length === 1) {
+          constraint = { type: "Horizontal", line: lines[0]! };
+        }
+        break;
+      case "vertical":
+        if (lines.length === 1) {
+          constraint = { type: "Vertical", line: lines[0]! };
+        }
+        break;
+      case "tangent":
+        if (lines.length === 1 && circles.length === 1) {
+          constraint = { type: "Tangent", line: lines[0]!, curve: circles[0]! };
+        }
+        break;
+      case "equal":
+        if (lines.length === 2) {
+          constraint = { type: "EqualLength", lineA: lines[0]!, lineB: lines[1]! };
+        }
+        break;
+      case "equalRadius":
+        if (circles.length === 2) {
+          constraint = { type: "EqualRadius", circleA: circles[0]!, circleB: circles[1]! };
+        }
+        break;
+      case "concentric":
+        if (circles.length === 2) {
+          constraint = { type: "Concentric", circleA: circles[0]!, circleB: circles[1]! };
+        }
+        break;
+      case "fixed":
+        if (pts.length === 1) {
+          constraint = {
+            type: "Fixed",
+            point: pts[0]!,
+            x: params.x ?? 0,
+            y: params.y ?? 0,
+          };
+        }
+        break;
+      case "offsetCoincident":
+        if (pts.length === 2) {
+          constraint = {
+            type: "OffsetCoincident",
+            pointA: pts[0]!,
+            pointB: pts[1]!,
+            dx: params.dx ?? 0,
+            dy: params.dy ?? 0,
+          };
+        }
+        break;
+      case "pointOnCircle":
+        if (pts.length === 1 && circles.length === 1) {
+          constraint = { type: "PointOnCircle", point: pts[0]!, circle: circles[0]! };
+        }
+        break;
+      case "lineThroughCenter":
+        if (lines.length === 1 && circles.length === 1) {
+          constraint = { type: "LineThroughCenter", line: lines[0]!, circle: circles[0]! };
+        }
+        break;
+      case "midpoint":
+        if (pts.length === 1 && lines.length === 1) {
+          constraint = { type: "Midpoint", point: pts[0]!, line: lines[0]! };
+        }
+        break;
+      case "symmetric":
+        if (pts.length === 2 && lines.length === 1) {
+          constraint = {
+            type: "Symmetric",
+            pointA: pts[0]!,
+            pointB: pts[1]!,
+            axis: lines[0]!,
+          };
+        }
+        break;
+      case "distance":
+        if (pts.length === 2) {
+          constraint = {
+            type: "Distance",
+            pointA: pts[0]!,
+            pointB: pts[1]!,
+            distance: params.distance ?? 10,
+          };
+        }
+        break;
+      case "pointLineDistance":
+        if (pts.length === 1 && lines.length === 1) {
+          constraint = {
+            type: "PointLineDistance",
+            point: pts[0]!,
+            line: lines[0]!,
+            distance: params.distance ?? 10,
+          };
+        }
+        break;
+      case "lineLineDistance":
+        if (lines.length === 2) {
+          constraint = {
+            type: "LineLineDistance",
+            lineA: lines[0]!,
+            lineB: lines[1]!,
+            distance: params.distance ?? 10,
+          };
+        }
+        break;
+      case "angle":
+        if (lines.length === 2) {
+          constraint = {
+            type: "Angle",
+            lineA: lines[0]!,
+            lineB: lines[1]!,
+            angleDeg: params.angleDeg ?? 90,
+          };
+        }
+        break;
+      case "radius":
+        if (circles.length === 1) {
+          constraint = {
+            type: "Radius",
+            circle: circles[0]!,
+            radius: params.radius ?? 5,
+          };
+        }
+        break;
+      case "length":
+        if (lines.length === 1) {
+          constraint = {
+            type: "Length",
+            line: lines[0]!,
+            length: params.length ?? 10,
+          };
+        }
+        break;
+      case "horizontalDistance":
+        if (pts.length === 1 || pts.length === 2) {
+          constraint = {
+            type: "HorizontalDistance",
+            point: pts[0]!,
+            ...(pts[1] ? { pointB: pts[1] } : {}),
+            x: params.x ?? 0,
+          };
+        }
+        break;
+      case "verticalDistance":
+        if (pts.length === 1 || pts.length === 2) {
+          constraint = {
+            type: "VerticalDistance",
+            point: pts[0]!,
+            ...(pts[1] ? { pointB: pts[1] } : {}),
+            y: params.y ?? 0,
+          };
+        }
+        break;
+      case "diameter":
+        if (circles.length === 1) {
+          constraint = {
+            type: "Diameter",
+            circle: circles[0]!,
+            diameter: params.diameter ?? 10,
+          };
+        }
+        break;
+    }
+
+    if (!constraint) return false;
+    get().addConstraint(constraint);
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
+    return true;
+  },
+
   applyHorizontal: () => {
     const state = get();
     if (state.selectedSegments.length !== 1) return;
@@ -967,7 +1445,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     if (seg?.type !== "Line") return;
 
     get().addConstraint({ type: "Horizontal", line: idx });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   applyVertical: () => {
@@ -978,11 +1457,23 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     if (seg?.type !== "Line") return;
 
     get().addConstraint({ type: "Vertical", line: idx });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   applyDistance: (distance) => {
     const state = get();
+    if (state.selectedPoints.length === 2) {
+      get().addConstraint({
+        type: "Distance",
+        pointA: state.selectedPoints[0]!,
+        pointB: state.selectedPoints[1]!,
+        distance,
+      });
+      set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+      get().solveSketch();
+      return;
+    }
     if (state.selectedSegments.length !== 2) return;
     const [a, b] = state.selectedSegments;
 
@@ -992,7 +1483,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
       pointB: { type: "LineStart", index: b! },
       distance,
     });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   applyLength: (length) => {
@@ -1001,7 +1493,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     const idx = state.selectedSegments[0]!;
 
     get().addConstraint({ type: "Length", line: idx, length });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   applyParallel: () => {
@@ -1010,7 +1503,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     const [a, b] = state.selectedSegments;
 
     get().addConstraint({ type: "Parallel", lineA: a!, lineB: b! });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   applyPerpendicular: () => {
@@ -1019,7 +1513,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     const [a, b] = state.selectedSegments;
 
     get().addConstraint({ type: "Perpendicular", lineA: a!, lineB: b! });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   applyEqual: () => {
@@ -1028,7 +1523,8 @@ export const useSketchStore = create<SketchStore>((set, get) => {
     const [a, b] = state.selectedSegments;
 
     get().addConstraint({ type: "EqualLength", lineA: a!, lineB: b! });
-    set({ selectedSegments: [], constraintTool: "none" });
+    set({ selectedSegments: [], selectedPoints: [], constraintTool: "none" });
+    get().solveSketch();
   },
 
   // Loft mode actions

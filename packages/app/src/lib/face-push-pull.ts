@@ -9,12 +9,18 @@ import {
   inverseTransformPointByPart,
   inverseTransformNormalByPart,
   inverseRotateVecByEulerXYZ,
+  partitionSketchSegmentsAndRemap,
+  reconcileConstraintsWithDiff,
   f64,
   type ArbitraryPlane,
 } from "@vcad/core";
 import type { TriangleMesh } from "@vcad/engine";
 import type { SketchSegment2D, Vec2, Vec3 } from "@vcad/ir";
 import { findCoplanarTriangles } from "@/lib/sub-feature-geometry";
+import {
+  clearOverriddenSketchBindings,
+  syncDependentParts,
+} from "@/lib/associative-sync";
 
 export interface PlanarFaceProfile {
   plane: ArbitraryPlane;
@@ -647,6 +653,7 @@ export function pushPullFace(
           { space: "local" },
         );
         if (ok) {
+          syncDependentParts(part.id);
           reselectMovedFace(part.id, expectedMovedOrigin, profile.normal);
           return { ok: true, newPartId: part.id };
         }
@@ -675,6 +682,7 @@ export function pushPullFace(
           { space: "local" },
         );
         if (ok) {
+          syncDependentParts(part.id);
           reselectMovedFace(part.id, expectedMovedOrigin, profile.normal);
           return { ok: true, newPartId: part.id };
         }
@@ -706,6 +714,24 @@ export function pushPullFace(
             { space: "local" },
           );
           if (ok) {
+            const rawConstraints = docStore.getSketchConstraintsForPart(part.id);
+            const { constraints: reconciled, changedIndices } =
+              reconcileConstraintsWithDiff(nextSegments, rawConstraints);
+            const refs = docStore.getSketchExternalRefsForPart(part.id);
+            const dummyRefs = refs.map(() => ({
+              type: "Line" as const,
+              start: { x: 0, y: 0 },
+              end: { x: 1, y: 0 },
+            }));
+            const refIndices = dummyRefs.map((_, i) => nextSegments.length + i);
+            const partitioned = partitionSketchSegmentsAndRemap(
+              [...nextSegments, ...dummyRefs],
+              refIndices,
+              reconciled,
+            );
+            clearOverriddenSketchBindings(part.sketchNodeId, changedIndices, rawConstraints);
+            docStore.persistSketchConstraints(part.id, partitioned.remappedConstraints);
+            syncDependentParts(part.id);
             reselectMovedFace(part.id, expectedMovedOrigin, profile.normal);
             return { ok: true, newPartId: part.id };
           }
@@ -746,6 +772,7 @@ export function pushPullFace(
           });
         }
         reselectMovedFace(part.id, expectedMovedOrigin, profile.normal);
+        syncDependentParts(part.id);
         return { ok: true, newPartId: part.id };
       }
     }
@@ -768,6 +795,7 @@ export function pushPullFace(
         });
       }
       reselectMovedFace(part.id, expectedMovedOrigin, profile.normal);
+      syncDependentParts(part.id);
       return { ok: true, newPartId: part.id };
     }
   }

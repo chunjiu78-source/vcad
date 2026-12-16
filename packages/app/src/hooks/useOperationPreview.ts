@@ -5,7 +5,6 @@ import {
   getSketchPlaneDirections,
   chainClosedProfileSegments,
 } from "@vcad/core";
-import type { Vec3 } from "@vcad/ir";
 
 /**
  * Continuously rebuilds the downstream operation's preview mesh as the user
@@ -64,37 +63,12 @@ export function useOperationPreview() {
           const chained = chainClosedProfileSegments(segments);
           const profileSegments = chained.closed ? chained.segments : segments;
 
-          if (pendingOperation.kind === "extrude") {
-            if (segments.length === 0) {
-              setPreviewMesh(null);
-              return;
-            }
-            const depth = pendingOperation.flip ? -pendingOperation.depth : pendingOperation.depth;
-            const direction: Vec3 = {
-              x: normal.x * depth,
-              y: normal.y * depth,
-              z: normal.z * depth,
-            };
-            const mesh = engine.evaluateExtrudePreview(origin, x_dir, y_dir, profileSegments, direction);
-            setPreviewMesh(mesh);
-          } else if (pendingOperation.kind === "revolve") {
-            if (segments.length === 0) {
-              setPreviewMesh(null);
-              return;
-            }
-            const axisDir = pendingOperation.flip
-              ? { x: -x_dir.x, y: -x_dir.y, z: -x_dir.z }
-              : x_dir;
-            const mesh = engine.evaluateRevolvePreview(
-              origin,
-              x_dir,
-              y_dir,
-              profileSegments,
-              origin,
-              axisDir,
-              pendingOperation.angleDeg,
-            );
-            setPreviewMesh(mesh);
+          if (pendingOperation.kind === "extrude" || pendingOperation.kind === "revolve") {
+            // Extrude and revolve sketches render a non-selectable closed planar
+            // face (and revolve axis for revolve) inside SketchPlane3D instead
+            // of generating a 3D volume directly upon loop closure.
+            setPreviewMesh(null);
+            return;
           } else if (pendingOperation.kind === "sweep") {
             if (segments.length === 0) {
               setPreviewMesh(null);

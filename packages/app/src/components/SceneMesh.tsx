@@ -4,7 +4,18 @@ import { Line, Html, Outlines } from "@react-three/drei";
 import { useThree } from "@react-three/fiber";
 import { MeshBVH, acceleratedRaycast, type MeshBVHOptions } from "three-mesh-bvh";
 import type { TriangleMesh, PartInfo, FaceInfo } from "@vcad/core";
-import { useUiStore, useDocumentStore, useSketchStore, isPcbBoardPart, isStitchPart, isEmbroideryPatternPart } from "@vcad/core";
+import {
+  useUiStore,
+  useDocumentStore,
+  useSketchStore,
+  computePlaneFromFace,
+  CONSTRAINT_SPECS,
+  isConstraintSelectionReady,
+  splitSelectedSegmentsByKind,
+  isPcbBoardPart,
+  isStitchPart,
+  isEmbroideryPatternPart,
+} from "@vcad/core";
 import { extractEdgesAsync } from "@/lib/edges-worker-pool";
 import { useElectronicsStore } from "@/stores/electronics-store";
 import { useEmbroideryStore } from "@/stores/embroidery-store";
@@ -19,7 +30,19 @@ import {
 import { useDebugOverlayStore } from "@/stores/debug-overlay-store";
 import { inspectTriangleFromMesh as runInspectTriangle } from "./TriangleInspector";
 import { pickSubFeature } from "@/lib/sub-feature-picking";
-import { findCoplanarTriangles, buildFaceHighlightGeometry } from "@/lib/sub-feature-geometry";
+import {
+  findCoplanarTriangles,
+  buildFaceHighlightGeometry,
+  getEdgeEndpoints,
+  getVertex,
+} from "@/lib/sub-feature-geometry";
+import {
+  buildSketchFaceAttachment,
+  buildSketchExternalRef,
+  projectWorldPointToSketch2D,
+  projectFaceOntoSketchLine,
+} from "@/lib/associative-sync";
+import { extractPlanarFaceProfile } from "@/lib/face-push-pull";
 import { useAnalyzeStore } from "@/stores/analyze-store";
 
 // Selection reads as brand-orange feature-edge lines (same design as the
@@ -474,6 +497,16 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
   }, [materialDef]);
 
   useEffect(() => {
+    return () => {
+      const geo = geoRef.current;
+      if (geo) {
+        geo.boundsTree = undefined;
+        geo.dispose();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     setGeoReady(false);
     const geo = geoRef.current;
     if (!geo) return;
@@ -517,10 +550,16 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
         bakedNormals = new Float32Array(0);
       }
 
-      geo.setAttribute("position", new THREE.BufferAttribute(bakedPositions, 3));
-      geo.setIndex(new THREE.BufferAttribute(bakedIndices, 1));
+      const posAttr = new THREE.BufferAttribute(bakedPositions, 3);
+      posAttr.needsUpdate = true;
+      geo.setAttribute("position", posAttr);
+      const idxAttr = new THREE.BufferAttribute(bakedIndices, 1);
+      idxAttr.needsUpdate = true;
+      geo.setIndex(idxAttr);
       if (bakedNormals.length === bakedPositions.length) {
-        geo.setAttribute("normal", new THREE.BufferAttribute(bakedNormals, 3));
+        const normAttr = new THREE.BufferAttribute(bakedNormals, 3);
+        normAttr.needsUpdate = true;
+        geo.setAttribute("normal", normAttr);
       } else {
         geo.computeVertexNormals();
       }
@@ -536,7 +575,6 @@ export function ImportedMesh({ mesh, materialKey }: ImportedMeshProps) {
     return () => {
       disposed = true;
       geo.boundsTree = undefined;
-      geo.dispose();
     };
   }, [mesh, invalidate]);
 
@@ -579,6 +617,7 @@ export const SceneMesh = memo(function SceneMesh({
   const select = useUiStore((s) => s.select);
   const toggleSelect = useUiStore((s) => s.toggleSelect);
   const selectItem = useUiStore((s) => s.selectItem);
+  const toggleItem = useUiStore((s) => s.toggleItem);
   const setHoveredItem = useUiStore((s) => s.setHoveredItem);
   const selectionFilter = useUiStore((s) => s.selectionFilter);
   const showWireframe = useUiStore((s) => s.showWireframe);
@@ -772,6 +811,16 @@ export const SceneMesh = memo(function SceneMesh({
   }, [isRenaming]);
 
   useEffect(() => {
+    return () => {
+      const geo = geoRef.current;
+      if (geo) {
+        geo.boundsTree = undefined;
+        geo.dispose();
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
     setGeoReady(false);
     const geo = geoRef.current;
     if (!geo) return;
@@ -780,8 +829,12 @@ export const SceneMesh = memo(function SceneMesh({
     const positions = new Float32Array(mesh.positions);
     const indices = new Uint32Array(mesh.indices);
 
-    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    const posAttr = new THREE.BufferAttribute(positions, 3);
+    posAttr.needsUpdate = true;
+    geo.setAttribute("position", posAttr);
+    const idxAttr = new THREE.BufferAttribute(indices, 1);
+    idxAttr.needsUpdate = true;
+    geo.setIndex(idxAttr);
 
     // Kernel emits crease-aware vertex normals as part of the render-ready
     // mesh (see `apply_default_creased_normals` in vcad-kernel-tessellate).
@@ -791,7 +844,9 @@ export const SceneMesh = memo(function SceneMesh({
     // any future renderer.
     if (mesh.normals && mesh.normals.length === positions.length) {
       const normals = new Float32Array(mesh.normals);
-      geo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+      const normAttr = new THREE.BufferAttribute(normals, 3);
+      normAttr.needsUpdate = true;
+      geo.setAttribute("normal", normAttr);
     } else {
       console.warn(
         "[SceneMesh] kernel emitted mesh without normals — rebuild @vcad/kernel-wasm; falling back to computed normals",
@@ -802,10 +857,14 @@ export const SceneMesh = memo(function SceneMesh({
     // Per-vertex colors: an Analyze field overlay (stress/displacement,
     // #592) wins over baked mesh colors (e.g. embroidery thread colors).
     if (analyzeColors && analyzeColors.length === positions.length) {
-      geo.setAttribute("color", new THREE.BufferAttribute(analyzeColors, 3));
+      const colAttr = new THREE.BufferAttribute(analyzeColors, 3);
+      colAttr.needsUpdate = true;
+      geo.setAttribute("color", colAttr);
     } else if (mesh.colors && mesh.colors.length === positions.length) {
       const colors = new Float32Array(mesh.colors);
-      geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      const colAttr = new THREE.BufferAttribute(colors, 3);
+      colAttr.needsUpdate = true;
+      geo.setAttribute("color", colAttr);
     } else {
       geo.deleteAttribute("color");
     }
@@ -818,13 +877,11 @@ export const SceneMesh = memo(function SceneMesh({
     // The geometry buffers were just populated imperatively — R3F's
     // `frameloop="demand"` doesn't observe this mutation, so without an
     // explicit kick the freshly-built mesh never paints until some unrelated
-    // event (orbit, resize, hover) happens to schedule a frame. That gap is
-    // the intermittent "white screen": geometry present, no frame drawn.
+    // event (orbit, resize, hover) happens to schedule a frame.
     invalidate();
 
     return () => {
       geo.boundsTree = undefined;
-      geo.dispose();
     };
   }, [mesh, partInfo.name, invalidate, analyzeColors]);
 
@@ -914,25 +971,170 @@ export const SceneMesh = memo(function SceneMesh({
         return;
       }
 
-      // In face selection mode, select the face
+      // In face selection mode, select the face + capture associative attachment
       if (faceSelectionMode && e.faceIndex != null) {
         const faceInfo = computeFaceInfo(mesh, e.faceIndex, partInfo.id);
-        selectFace(faceInfo);
+        const attachment = buildSketchFaceAttachment(
+          faceInfo,
+          computePlaneFromFace(faceInfo),
+        );
+        selectFace(faceInfo, attachment);
         return;
       }
 
-      // Sub-feature picker: vertex / edge / face / body, gated by the
-      // current selectionFilter. Falls through to body-only behavior when
-      // the filter is "auto" and there's no candidate within threshold,
-      // or when the filter is explicitly "body".
-      // ⌘-click (metaKey) toggles multi-select for boolean workflows —
-      // selection order is preserved (first selected = base), matching the
-      // native app. Shift-click keeps working as the historical alias.
-      const isToggle = e.nativeEvent.shiftKey || e.nativeEvent.metaKey;
+      // Direct 3D face / edge / vertex picking while in sketch constraint tool OR externalRefMode
+      const skState = useSketchStore.getState();
+      const inConstraintPick =
+        skState.active && (skState.externalRefMode || skState.constraintTool !== "none");
+      if (inConstraintPick && e.faceIndex != null) {
+        const subItem = pickSubFeature({
+          triIndex: e.faceIndex,
+          hitPoint: e.point,
+          mesh,
+          partId: partInfo.id,
+          filter: "auto",
+          camera,
+          viewport: viewportSize,
+        });
 
-      // Toggle-clicks work at the part level (skip the sub-feature picker):
-      // boolean workflows consume ordered part selections, and this matches
-      // the native app's ⌘-click semantics.
+        const activeTool = skState.constraintTool;
+        const keepTool = activeTool !== "none";
+        const spec = activeTool !== "none" ? CONSTRAINT_SPECS[activeTool] : null;
+        const { lines } = splitSelectedSegmentsByKind(
+          skState.segments,
+          skState.selectedSegments,
+        );
+        const needsPoint = spec
+          ? spec.allowTwoPoints
+            ? skState.selectedPoints.length < 2
+            : skState.selectedPoints.length < spec.needPoints
+          : false;
+        const needsLine = spec ? lines.length < spec.needLines : false;
+
+        const maybeAutoApply = () => {
+          if (!spec || spec.paramFields.length > 0 || spec.allowTwoPoints) return;
+          const latest = useSketchStore.getState();
+          if (
+            latest.constraintTool !== "none" &&
+            isConstraintSelectionReady(
+              latest.constraintTool,
+              latest.segments,
+              latest.selectedPoints,
+              latest.selectedSegments,
+            )
+          ) {
+            latest.applyActiveConstraint();
+          }
+        };
+
+        // 1. Vertex hit (or tool only accepts points)
+        if (
+          subItem?.kind === "vertex" &&
+          (needsPoint || skState.externalRefMode || !needsLine)
+        ) {
+          const v = getVertex(mesh, subItem.vertexId);
+          const worldPt = { x: v.x, y: v.y, z: v.z };
+          const p2d = projectWorldPointToSketch2D(worldPt, skState.plane, skState.origin);
+          skState.addExternalReference(
+            buildSketchExternalRef(partInfo.id, "vertex", worldPt, worldPt),
+            { type: "Line", start: p2d, end: p2d },
+            { keepTool, selectAs: keepTool ? "point" : undefined },
+          );
+          maybeAutoApply();
+          return;
+        }
+
+        // 2. Edge hit (or close to an edge)
+        if (
+          subItem?.kind === "edge" &&
+          (needsLine || skState.externalRefMode)
+        ) {
+          const { a, b } = getEdgeEndpoints(mesh, subItem.edgeId);
+          const wA = { x: a.x, y: a.y, z: a.z };
+          const wB = { x: b.x, y: b.y, z: b.z };
+          const s2d = projectWorldPointToSketch2D(wA, skState.plane, skState.origin);
+          const e2d = projectWorldPointToSketch2D(wB, skState.plane, skState.origin);
+          skState.addExternalReference(
+            buildSketchExternalRef(partInfo.id, "edge", wA, wB),
+            { type: "Line", start: s2d, end: e2d },
+            { keepTool, selectAs: keepTool ? "line" : undefined },
+          );
+          maybeAutoApply();
+          return;
+        }
+
+        // 3. Planar face clicked directly -> intersect/project face onto sketch line
+        const faceProf = extractPlanarFaceProfile(mesh, e.faceIndex);
+        // Convert raycast hitPoint from Three world (Y-up) to kernel (Z-up).
+        const kernelHitPt = { x: e.point.x, y: -e.point.z, z: e.point.y };
+        if (faceProf && (needsLine || skState.externalRefMode)) {
+          const projected = projectFaceOntoSketchLine(
+            faceProf.origin,
+            faceProf.normal,
+            faceProf.loop3d,
+            kernelHitPt,
+            skState.plane,
+            skState.origin,
+          );
+          skState.addExternalReference(
+            buildSketchExternalRef(
+              partInfo.id,
+              "edge",
+              projected.worldStart,
+              projected.worldEnd,
+            ),
+            projected.seg2d,
+            { keepTool, selectAs: keepTool ? "line" : undefined },
+          );
+          maybeAutoApply();
+          return;
+        }
+
+        // 4. Point-only constraint clicked on a face/edge -> pick nearest corner vertex on face
+        if (needsPoint && faceProf && faceProf.loop3d.length > 0) {
+          let nearest = faceProf.loop3d[0]!;
+          let bestD = Infinity;
+          for (const v of faceProf.loop3d) {
+            const d = Math.hypot(v.x - kernelHitPt.x, v.y - kernelHitPt.y, v.z - kernelHitPt.z);
+            if (d < bestD) {
+              bestD = d;
+              nearest = v;
+            }
+          }
+          const p2d = projectWorldPointToSketch2D(nearest, skState.plane, skState.origin);
+          skState.addExternalReference(
+            buildSketchExternalRef(partInfo.id, "vertex", nearest, nearest),
+            { type: "Line", start: p2d, end: p2d },
+            { keepTool, selectAs: keepTool ? "point" : undefined },
+          );
+          maybeAutoApply();
+          return;
+        }
+      }
+
+      // Multi-select faces with Shift/Cmd/Ctrl when in Face filter or when a face is already selected
+      const isToggle = e.nativeEvent.shiftKey || e.nativeEvent.metaKey || e.nativeEvent.ctrlKey;
+      const currentSelection = useUiStore.getState().selection;
+      if (
+        isToggle &&
+        e.faceIndex != null &&
+        (selectionFilter === "face" || currentSelection.some((s) => s.kind === "face"))
+      ) {
+        const facePick = pickSubFeature({
+          triIndex: e.faceIndex,
+          hitPoint: e.point,
+          mesh,
+          partId: partInfo.id,
+          filter: "face",
+          camera,
+          viewport: viewportSize,
+        });
+        if (facePick?.kind === "face") {
+          toggleItem(facePick);
+          return;
+        }
+      }
+
       if (isToggle) {
         toggleSelect(effectiveSelectionId);
         return;
@@ -968,6 +1170,7 @@ export const SceneMesh = memo(function SceneMesh({
       toggleSelect,
       select,
       selectItem,
+      toggleItem,
       selectionFilter,
       camera,
       viewportSize,
@@ -1021,7 +1224,8 @@ export const SceneMesh = memo(function SceneMesh({
         if (isCameraNavigating() || ui.isOrbiting || ui.isDraggingGizmo || ui.isGizmoHovered) {
           return;
         }
-        if (useSketchStore.getState().faceSelectionMode) {
+        const sk = useSketchStore.getState();
+        if (sk.faceSelectionMode) {
           setHoveredFace(computeFaceInfo(mesh, pending.faceIndex, partInfo.id));
           return;
         }
@@ -1030,7 +1234,10 @@ export const SceneMesh = memo(function SceneMesh({
           hitPoint: pending.point,
           mesh,
           partId: partInfo.id,
-          filter: ui.selectionFilter,
+          filter:
+            sk.active && (sk.externalRefMode || sk.constraintTool !== "none")
+              ? "auto"
+              : ui.selectionFilter,
           camera,
           viewport: viewportSize,
         });

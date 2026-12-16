@@ -192,6 +192,48 @@ export function ToolPalette() {
     // (schematic vs board), rendered by CircuitTabTools rather than ToolDefs.
     if (targetTab === "circuit") return <CircuitTabTools />;
     const defs = byTab[targetTab];
+    if (targetTab === "sketch" && defs.some((d) => d.group === "geom" || d.group === "dim")) {
+      const topRow = defs.filter((d) => d.group === "ops" || d.group === "draw" || d.group === "snap");
+      const geomRow = defs.filter((d) => d.group === "geom");
+      const dimRow = defs.filter((d) => d.group === "dim");
+      return (
+        <div className="flex flex-col w-full py-0.5 gap-0.5">
+          <div className="flex flex-wrap items-center">
+            {topRow.map((def) => (
+              <ToolPaletteButton
+                key={def.id}
+                def={def}
+                expanded={toolbarExpanded}
+              />
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center border-t border-border/20 pt-0.5">
+            <span className="px-1.5 text-[10px] font-medium text-amber-400/80 whitespace-nowrap select-none">
+              {t("toolbar.group.geom_constraints")}
+            </span>
+            {geomRow.map((def) => (
+              <ToolPaletteButton
+                key={def.id}
+                def={def}
+                expanded={toolbarExpanded}
+              />
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center border-t border-border/20 pt-0.5">
+            <span className="px-1.5 text-[10px] font-medium text-amber-400/80 whitespace-nowrap select-none">
+              {t("toolbar.group.dim_constraints")}
+            </span>
+            {dimRow.map((def) => (
+              <ToolPaletteButton
+                key={def.id}
+                def={def}
+                expanded={toolbarExpanded}
+              />
+            ))}
+          </div>
+        </div>
+      );
+    }
     return (
       <>
         {defs.map((def) => (
@@ -301,13 +343,15 @@ export function ToolPalette() {
         <div className="flex-1" />
       </div>
 
-      {/* Row 2: active tab content — same horizontal rhythm as the tab strip,
-          with horizontal scroll + soft right-edge fade when tools overflow. */}
+      {/* Row 2: active tab content — sketch expands cleanly into labeled rows
+          for all 24 geometric + dimensional constraints; other tabs keep a
+          single scrollable row. */}
       <div
         className={cn(
-          "flex items-center h-8 px-1",
-          "overflow-x-auto no-scrollbar",
-          "[mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent_100%)]",
+          "flex items-center px-1",
+          sketchActive && displayedTab === "sketch"
+            ? "min-h-8"
+            : "h-8 overflow-x-auto no-scrollbar [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent_100%)]",
         )}
       >
         {renderTabContent(displayedTab)}

@@ -83,6 +83,7 @@ if (import.meta.env.DEV && typeof window !== "undefined") {
 }
 import type { Document } from "@vcad/ir";
 import { useEngine } from "@/hooks/useEngine";
+import { useParameterSync } from "@/hooks/useParameterSync";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { useKeybindingDispatcher } from "@/hooks/useKeybindingDispatcher";
 import { useOperationPreview } from "@/hooks/useOperationPreview";
@@ -215,6 +216,7 @@ function FeatureTreeSlot({ sketchActive }: { sketchActive: boolean }) {
 
 export function App() {
   useEngine();
+  useParameterSync();
   useThemeSync();
   useAutoSave();
   useUrlSync();

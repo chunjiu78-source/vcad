@@ -13,7 +13,7 @@
  * with three different copies of the same rectangle builder.
  */
 
-import type { Vec2, Vec3, SketchSegment2D } from "@vcad/ir";
+import type { Vec2, Vec3, SketchSegment2D, SketchConstraint, EntityRef } from "@vcad/ir";
 import type { SketchPlane } from "./types.js";
 import { getKernelWasmSync } from "./wasm-singleton.js";
 
@@ -334,10 +334,12 @@ function hitTestSegmentsJs(
   segments: SketchSegment2D[],
   point: Vec2,
   tolerance: number,
+  filterType?: "Line" | "Arc",
 ): number | null {
   let best: { idx: number; dist: number } | null = null;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
+    if (filterType && seg.type !== filterType) continue;
     let d: number;
     if (seg.type === "Line") {
       d = pointToSegmentDistance(point, seg.start, seg.end);
@@ -350,6 +352,77 @@ function hitTestSegmentsJs(
     }
   }
   return best ? best.idx : null;
+}
+
+/**
+ * Find the closest segment matching `filterType` ("Line" or "Arc") within
+ * `tolerance`, or `null` if none matches.
+ */
+export function hitTestSegmentsByKind(
+  segments: SketchSegment2D[],
+  point: Vec2,
+  tolerance: number,
+  filterType?: "Line" | "Arc",
+): number | null {
+  if (!filterType) return hitTestSegments(segments, point, tolerance);
+  return hitTestSegmentsJs(segments, point, tolerance, filterType);
+}
+
+/** Resolve an `EntityRef` (endpoint or arc center) to its 2D sketch position. */
+export function resolveEntityRefPoint(
+  segments: readonly SketchSegment2D[],
+  ref: EntityRef,
+): Vec2 | null {
+  const seg = segments[ref.index];
+  if (!seg) return null;
+  switch (ref.type) {
+    case "Point":
+    case "LineStart":
+    case "ArcStart":
+      return seg.start;
+    case "LineEnd":
+    case "ArcEnd":
+      return seg.end;
+    case "Center":
+      return seg.type === "Arc" ? seg.center : null;
+  }
+}
+
+/** Compare two `EntityRef` values by type and segment index. */
+export function entityRefEquals(a: EntityRef, b: EntityRef): boolean {
+  return a.type === b.type && a.index === b.index;
+}
+
+/**
+ * Find the closest pickable sketch vertex or arc center within `tolerance`.
+ * Prefers centers/endpoints directly under the cursor.
+ */
+export function hitTestPoint(
+  segments: readonly SketchSegment2D[],
+  point: Vec2,
+  tolerance: number,
+): EntityRef | null {
+  let bestRef: EntityRef | null = null;
+  let bestDist = tolerance;
+  const consider = (ref: EntityRef, pos: Vec2) => {
+    const d = Math.hypot(point.x - pos.x, point.y - pos.y);
+    if (d < bestDist) {
+      bestDist = d;
+      bestRef = ref;
+    }
+  };
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.type === "Line") {
+      consider({ type: "LineStart", index: i }, seg.start);
+      consider({ type: "LineEnd", index: i }, seg.end);
+    } else {
+      consider({ type: "Center", index: i }, seg.center);
+      consider({ type: "ArcStart", index: i }, seg.start);
+      consider({ type: "ArcEnd", index: i }, seg.end);
+    }
+  }
+  return bestRef;
 }
 
 function pointToSegmentDistance(p: Vec2, a: Vec2, b: Vec2): number {
@@ -537,10 +610,17 @@ export function buildCircle(
   return out;
 }
 
+export interface ChainedSegmentMapping {
+  index: number;
+  reversed: boolean;
+}
+
 export interface ChainedProfileResult {
   segments: SketchSegment2D[];
   closed: boolean;
   maxGap: number;
+  /** Maps original segment index -> chained segment index and endpoint reversal flag. */
+  mapping?: Map<number, ChainedSegmentMapping>;
 }
 
 function cloneSegmentWithEndpoints(
@@ -573,35 +653,42 @@ export function chainClosedProfileSegments(
   segments: SketchSegment2D[],
   tol = 1e-2,
 ): ChainedProfileResult {
-  const valid = segments.filter(
-    (s) => Math.hypot(s.end.x - s.start.x, s.end.y - s.start.y) > 1e-9,
-  );
-  if (valid.length === 0) {
+  const validEntries: { origIdx: number; seg: SketchSegment2D }[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i]!;
+    if (Math.hypot(s.end.x - s.start.x, s.end.y - s.start.y) > 1e-9) {
+      validEntries.push({ origIdx: i, seg: s });
+    }
+  }
+  if (validEntries.length === 0) {
     return { segments, closed: false, maxGap: Infinity };
   }
-  if (valid.length === 1) {
-    const only = valid[0]!;
+  if (validEntries.length === 1) {
+    const only = validEntries[0]!.seg;
     const gap = Math.hypot(only.end.x - only.start.x, only.end.y - only.start.y);
-    return { segments: valid, closed: false, maxGap: gap };
+    return { segments: [only], closed: false, maxGap: gap };
   }
 
-  const used = new Array<boolean>(valid.length).fill(false);
-  const first = valid[0]!;
+  const used = new Array<boolean>(validEntries.length).fill(false);
+  const firstEntry = validEntries[0]!;
   const ordered: SketchSegment2D[] = [
-    cloneSegmentWithEndpoints(first, first.start, first.end, false),
+    cloneSegmentWithEndpoints(firstEntry.seg, firstEntry.seg.start, firstEntry.seg.end, false),
   ];
+  const mapping = new Map<number, ChainedSegmentMapping>([
+    [firstEntry.origIdx, { index: 0, reversed: false }],
+  ]);
   used[0] = true;
   let maxGap = 0;
 
-  for (let step = 1; step < valid.length; step++) {
+  for (let step = 1; step < validEntries.length; step++) {
     const tail = ordered[ordered.length - 1]!.end;
     let bestIdx = -1;
     let bestRev = false;
     let bestDist = Infinity;
 
-    for (let j = 0; j < valid.length; j++) {
+    for (let j = 0; j < validEntries.length; j++) {
       if (used[j]) continue;
-      const cand = valid[j]!;
+      const cand = validEntries[j]!.seg;
       const dStart = Math.hypot(cand.start.x - tail.x, cand.start.y - tail.y);
       if (dStart < bestDist) {
         bestDist = dStart;
@@ -622,8 +709,10 @@ export function chainClosedProfileSegments(
 
     used[bestIdx] = true;
     maxGap = Math.max(maxGap, bestDist);
-    const chosen = valid[bestIdx]!;
+    const chosenEntry = validEntries[bestIdx]!;
+    const chosen = chosenEntry.seg;
     const nextEnd = bestRev ? chosen.start : chosen.end;
+    mapping.set(chosenEntry.origIdx, { index: ordered.length, reversed: bestRev });
     ordered.push(cloneSegmentWithEndpoints(chosen, tail, nextEnd, bestRev));
   }
 
@@ -642,7 +731,141 @@ export function chainClosedProfileSegments(
     head,
     false,
   );
-  return { segments: ordered, closed: true, maxGap: Math.max(maxGap, closeGap) };
+  return {
+    segments: ordered,
+    closed: true,
+    maxGap: Math.max(maxGap, closeGap),
+    mapping,
+  };
+}
+
+function remapChainedEntityRef(
+  ref: EntityRef,
+  mapping: Map<number, ChainedSegmentMapping>,
+): EntityRef | null {
+  if (ref.type === "Point") return ref;
+  const entry = mapping.get(ref.index);
+  if (!entry) return null;
+  if (!entry.reversed) return { ...ref, index: entry.index };
+  switch (ref.type) {
+    case "LineStart":
+      return { type: "LineEnd", index: entry.index };
+    case "LineEnd":
+      return { type: "LineStart", index: entry.index };
+    case "ArcStart":
+      return { type: "ArcEnd", index: entry.index };
+    case "ArcEnd":
+      return { type: "ArcStart", index: entry.index };
+    case "Center":
+      return { type: "Center", index: entry.index };
+  }
+}
+
+/**
+ * Remap session sketch constraints onto the segment indices/orientations
+ * produced by `chainClosedProfileSegments`.
+ */
+export function remapConstraintsForChainedSegments(
+  constraints: readonly SketchConstraint[],
+  mapping: Map<number, ChainedSegmentMapping> | undefined,
+): SketchConstraint[] {
+  if (!mapping) return [...constraints];
+  const out: SketchConstraint[] = [];
+  for (const c of constraints) {
+    switch (c.type) {
+      case "Horizontal":
+      case "Vertical":
+      case "Length": {
+        const line = mapping.get(c.line)?.index;
+        if (line !== undefined) out.push({ ...c, line });
+        break;
+      }
+      case "Parallel":
+      case "Perpendicular":
+      case "EqualLength":
+      case "LineLineDistance":
+      case "Angle": {
+        const lineA = mapping.get(c.lineA)?.index;
+        const lineB = mapping.get(c.lineB)?.index;
+        if (lineA !== undefined && lineB !== undefined) out.push({ ...c, lineA, lineB });
+        break;
+      }
+      case "Radius":
+      case "Diameter": {
+        const circle = mapping.get(c.circle)?.index;
+        if (circle !== undefined) out.push({ ...c, circle });
+        break;
+      }
+      case "EqualRadius":
+      case "Concentric": {
+        const circleA = mapping.get(c.circleA)?.index;
+        const circleB = mapping.get(c.circleB)?.index;
+        if (circleA !== undefined && circleB !== undefined) {
+          out.push({ ...c, circleA, circleB });
+        }
+        break;
+      }
+      case "Tangent": {
+        const line = mapping.get(c.line)?.index;
+        const curve = mapping.get(c.curve)?.index;
+        const atPoint = c.atPoint ? remapChainedEntityRef(c.atPoint, mapping) ?? undefined : undefined;
+        if (line !== undefined && curve !== undefined) {
+          out.push({ ...c, line, curve, ...(atPoint ? { atPoint } : {}) });
+        }
+        break;
+      }
+      case "LineThroughCenter": {
+        const line = mapping.get(c.line)?.index;
+        const circle = mapping.get(c.circle)?.index;
+        if (line !== undefined && circle !== undefined) out.push({ ...c, line, circle });
+        break;
+      }
+      case "Coincident":
+      case "OffsetCoincident":
+      case "Distance": {
+        const pointA = remapChainedEntityRef(c.pointA, mapping);
+        const pointB = remapChainedEntityRef(c.pointB, mapping);
+        if (pointA && pointB) out.push({ ...c, pointA, pointB });
+        break;
+      }
+      case "Symmetric": {
+        const pointA = remapChainedEntityRef(c.pointA, mapping);
+        const pointB = remapChainedEntityRef(c.pointB, mapping);
+        const axis = mapping.get(c.axis)?.index;
+        if (pointA && pointB && axis !== undefined) out.push({ ...c, pointA, pointB, axis });
+        break;
+      }
+      case "PointOnLine":
+      case "Midpoint":
+      case "PointLineDistance": {
+        const point = remapChainedEntityRef(c.point, mapping);
+        const line = mapping.get(c.line)?.index;
+        if (point && line !== undefined) out.push({ ...c, point, line });
+        break;
+      }
+      case "PointOnCircle": {
+        const point = remapChainedEntityRef(c.point, mapping);
+        const circle = mapping.get(c.circle)?.index;
+        if (point && circle !== undefined) out.push({ ...c, point, circle });
+        break;
+      }
+      case "HorizontalDistance":
+      case "VerticalDistance": {
+        const point = remapChainedEntityRef(c.point, mapping);
+        const pointB = c.pointB ? remapChainedEntityRef(c.pointB, mapping) : undefined;
+        if (point && (!c.pointB || pointB)) {
+          out.push({ ...c, point, ...(pointB ? { pointB } : {}) });
+        }
+        break;
+      }
+      case "Fixed": {
+        const point = remapChainedEntityRef(c.point, mapping);
+        if (point) out.push({ ...c, point });
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 export interface HelixSweepNormalizeOptions {
@@ -766,4 +989,61 @@ export function normalizeSegmentsForHelixSweep(
     }
   }
   return out;
+}
+
+/**
+ * Partition sketch `segments` into solid-profile segments (non-reference) and
+ * external reference segments, chain the solid segments into a closed loop if
+ * possible, and remap `constraints` so solid segments occupy `0 .. solidLen-1`
+ * and reference segments occupy `solidLen .. solidLen+refLen-1`.
+ */
+export function partitionSketchSegmentsAndRemap(
+  segments: readonly SketchSegment2D[],
+  referenceSegmentIndices: readonly number[],
+  constraints: readonly SketchConstraint[],
+): {
+  solidSegments: SketchSegment2D[];
+  orderedSolidSegments: SketchSegment2D[];
+  closed: boolean;
+  maxGap: number;
+  remappedConstraints: SketchConstraint[];
+  keptRefOrder: number[];
+} {
+  const refSet = new Set(referenceSegmentIndices);
+  const solidSegments: SketchSegment2D[] = [];
+  const solidOrigIndices: number[] = [];
+  const refOrigIndices: number[] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    if (refSet.has(i)) {
+      refOrigIndices.push(i);
+    } else {
+      solidSegments.push(segments[i]!);
+      solidOrigIndices.push(i);
+    }
+  }
+
+  const chained = chainClosedProfileSegments(solidSegments);
+  const orderedSolidSegments = chained.closed ? chained.segments : solidSegments;
+  const solidLen = orderedSolidSegments.length;
+
+  const fullMapping = new Map<number, ChainedSegmentMapping>();
+  for (let sIdx = 0; sIdx < solidOrigIndices.length; sIdx++) {
+    const origIdx = solidOrigIndices[sIdx]!;
+    const mapped = chained.mapping?.get(sIdx);
+    fullMapping.set(origIdx, mapped ?? { index: sIdx, reversed: false });
+  }
+  for (let rPos = 0; rPos < refOrigIndices.length; rPos++) {
+    fullMapping.set(refOrigIndices[rPos]!, { index: solidLen + rPos, reversed: false });
+  }
+
+  const remappedConstraints = remapConstraintsForChainedSegments(constraints, fullMapping);
+  return {
+    solidSegments,
+    orderedSolidSegments,
+    closed: chained.closed,
+    maxGap: chained.maxGap,
+    remappedConstraints,
+    keptRefOrder: refOrigIndices,
+  };
 }

@@ -5,13 +5,18 @@ import {
   isExtrudePart,
   isRevolvePart,
   isSweepPart,
-  designConstraintsToSketch,
   getPartTransform,
   sketchLocalToWorld,
+  withUpdatedConstraintParams,
   type PartInfo,
-  type PendingOperation,
 } from "@vcad/core";
-import type { Vec3 } from "@vcad/ir";
+import type { SketchSegment2D, Vec3 } from "@vcad/ir";
+import {
+  extractFeaturePendingOp,
+  projectExternalRefToSketch2D,
+  solveSketchWithExternalRefs,
+  syncDependentParts,
+} from "@/lib/associative-sync";
 
 function cross(a: Vec3, b: Vec3): Vec3 {
   return {
@@ -25,10 +30,6 @@ function normalize(v: Vec3): Vec3 {
   const len = Math.hypot(v.x, v.y, v.z);
   if (len < 1e-12) return { x: 0, y: 0, z: 1 };
   return { x: v.x / len, y: v.y / len, z: v.z / len };
-}
-
-function dot(a: Vec3, b: Vec3): number {
-  return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 /** Check whether a part has an editable underlying Sketch2D feature. */
@@ -45,7 +46,8 @@ export function isSketchEditablePart(part: PartInfo | null | undefined): boolean
 export function openSketchEditorForPart(part: PartInfo): boolean {
   if (!isSketchEditablePart(part)) return false;
 
-  const { document } = useDocumentStore.getState();
+  const docStore = useDocumentStore.getState();
+  const { document } = docStore;
   const sketchNodeId = (part as { sketchNodeId: number }).sketchNodeId;
   const sketchNode = document.nodes[String(sketchNodeId)];
   if (!sketchNode || sketchNode.op.type !== "Sketch2D") return false;
@@ -69,78 +71,33 @@ export function openSketchEditorForPart(part: PartInfo): boolean {
     ),
   );
 
-  let pendingOp: PendingOperation | null = null;
-  if (isExtrudePart(part)) {
-    const extNode = document.nodes[String(part.extrudeNodeId)];
-    if (extNode?.op.type === "Extrude") {
-      const dir = extNode.op.direction;
-      const depth = Math.max(0.1, Math.hypot(dir.x, dir.y, dir.z) * normalScale);
-      const flip = dot(dir, localNormal) < 0;
-      pendingOp = {
-        kind: "extrude",
-        depth,
-        flip,
-        twistDeg: ((extNode.op.twist_angle ?? 0) * 180) / Math.PI,
-        scaleEnd: extNode.op.scale_end ?? 1,
-      };
-    }
-  } else if (isRevolvePart(part)) {
-    const revNode = document.nodes[String(part.revolveNodeId)];
-    if (revNode?.op.type === "Revolve") {
-      const flip = dot(revNode.op.axis_dir, sk.x_dir) < 0;
-      pendingOp = {
-        kind: "revolve",
-        angleDeg: revNode.op.angle_deg,
-        flip,
-      };
-    }
-  } else if (isSweepPart(part)) {
-    const sweepNode = document.nodes[String(part.sweepNodeId)];
-    if (sweepNode?.op.type === "Sweep") {
-      const path = sweepNode.op.path;
-      if (path.type === "Line") {
-        const height = Math.max(
-          0.1,
-          Math.hypot(
-            path.end.x - path.start.x,
-            path.end.y - path.start.y,
-            path.end.z - path.start.z,
-          ) * normalScale,
-        );
-        pendingOp = {
-          kind: "sweep",
-          pathType: "line",
-          height,
-          radius: 10,
-          turns: 2,
-        };
-      } else if (path.type === "Helix") {
-        pendingOp = {
-          kind: "sweep",
-          pathType: "helix",
-          height: path.height,
-          radius: path.radius,
-          turns: path.turns,
-        };
-      } else {
-        pendingOp = {
-          kind: "sweep",
-          pathType: "line",
-          height: 20,
-          radius: path.radius,
-          turns: 2,
-        };
-      }
-    }
-  }
-
+  const pendingOp = extractFeaturePendingOp(
+    document,
+    part,
+    sk.x_dir,
+    localNormal,
+    normalScale,
+  );
   if (!pendingOp) return false;
 
-  const restoredConstraints = designConstraintsToSketch(
-    document.constraints ?? [],
-    sketchNodeId,
-    sk.segments,
-  );
+  const restoredConstraints = docStore.getSketchConstraintsForPart(part.id);
+  const externalRefs = docStore.getSketchExternalRefsForPart(part.id);
+  const faceAttachment = docStore.getSketchFaceAttachmentForPart(part.id);
+
+  const solidLen = worldSketch.segments.length;
+  const refSegments: SketchSegment2D[] = externalRefs.map((ref) => {
+    const refPart = docStore.parts.find((p) => p.id === ref.targetPartId);
+    return refPart
+      ? projectExternalRefToSketch2D(
+          document,
+          refPart,
+          ref,
+          worldSketch.plane,
+          worldSketch.origin,
+        )
+      : { type: "Line", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } };
+  });
+  const referenceSegmentIndices = refSegments.map((_, i) => solidLen + i);
 
   useUiStore.getState().clearSelection();
   useSketchStore
@@ -149,9 +106,114 @@ export function openSketchEditorForPart(part: PartInfo): boolean {
       part.id,
       worldSketch.plane,
       worldSketch.origin,
-      worldSketch.segments,
+      [...worldSketch.segments, ...refSegments],
       pendingOp,
       restoredConstraints,
+      {
+        referenceSegmentIndices,
+        externalRefs,
+        faceAttachment,
+      },
     );
+  return true;
+}
+
+/**
+ * Update a numeric parameter of a sketch constraint directly on an existing
+ * 3D solid (Extrude, Revolve, or Sweep), re-solving the underlying 2D sketch
+ * in local space and updating the solid geometry in place.
+ */
+export function updatePartSketchConstraint(
+  partId: string,
+  constraintIndex: number,
+  values: Record<string, number>,
+): boolean {
+  const docStore = useDocumentStore.getState();
+  const part = docStore.parts.find((p) => p.id === partId);
+  if (!part || !isSketchEditablePart(part)) return false;
+
+  const sketchNodeId = (part as { sketchNodeId: number }).sketchNodeId;
+  const sketchNode = docStore.document.nodes[String(sketchNodeId)];
+  if (!sketchNode || sketchNode.op.type !== "Sketch2D") return false;
+
+  const sk = sketchNode.op;
+  const localNormal = normalize(cross(sk.x_dir, sk.y_dir));
+  const partTransform = getPartTransform(docStore.document, part);
+  const worldSketch = sketchLocalToWorld(
+    sk.origin,
+    sk.x_dir,
+    sk.y_dir,
+    sk.segments,
+    partTransform,
+  );
+  const normalScale = Math.max(
+    1e-4,
+    Math.hypot(
+      localNormal.x * partTransform.scale.x,
+      localNormal.y * partTransform.scale.y,
+      localNormal.z * partTransform.scale.z,
+    ),
+  );
+  const pendingOp = extractFeaturePendingOp(
+    docStore.document,
+    part,
+    sk.x_dir,
+    localNormal,
+    normalScale,
+  );
+  if (!pendingOp) return false;
+
+  const currentConstraints = docStore.getSketchConstraintsForPart(part.id);
+  const target = currentConstraints[constraintIndex];
+  if (!target) return false;
+
+  const updated = withUpdatedConstraintParams(target, values);
+  const nextConstraints = currentConstraints.map((c, i) =>
+    i === constraintIndex ? updated : c,
+  );
+
+  const refs = docStore.getSketchExternalRefsForPart(part.id);
+  const solidLen = worldSketch.segments.length;
+  const refSegments: SketchSegment2D[] = refs.map((ref) => {
+    const refPart = docStore.parts.find((p) => p.id === ref.targetPartId);
+    return refPart
+      ? projectExternalRefToSketch2D(
+          docStore.document,
+          refPart,
+          ref,
+          worldSketch.plane,
+          worldSketch.origin,
+        )
+      : { type: "Line", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } };
+  });
+
+  const solvedRes = solveSketchWithExternalRefs(
+    worldSketch.segments,
+    nextConstraints,
+    refSegments,
+    {
+      preserveUnconstrainedShape: true,
+      editedConstraintIndex: constraintIndex,
+    },
+  );
+
+  const ok = docStore.updateFeatureSketch(
+    part.id,
+    worldSketch.plane,
+    worldSketch.origin,
+    solvedRes.orderedSolidSegments,
+    pendingOp,
+    { space: "world" },
+  );
+  if (!ok) return false;
+
+  docStore.persistSketchConstraints(part.id, solvedRes.remappedConstraints);
+  if (refs.length > 0) {
+    const orderedRefs = solvedRes.keptRefOrder
+      .map((idx) => refs[idx - solidLen])
+      .filter((r): r is NonNullable<typeof r> => r != null);
+    docStore.setSketchExternalRefs(part.id, orderedRefs);
+  }
+  syncDependentParts(part.id);
   return true;
 }

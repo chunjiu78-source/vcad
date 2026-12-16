@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import { useThree } from "@react-three/fiber";
 import { TransformControls } from "@react-three/drei";
 
 const isCoarsePointer =
@@ -74,6 +75,7 @@ export function TransformGizmo({
 
   const parts = useDocumentStore((s) => s.parts);
   const document = useDocumentStore((s) => s.document);
+  const invalidate = useThree((s) => s.invalidate);
 
   const [proxy, setProxy] = useState<THREE.Object3D | null>(null);
   const proxyCallbackRef = useCallback((obj: THREE.Object3D | null) => {
@@ -102,7 +104,7 @@ export function TransformGizmo({
   const hasTransformableSelection = selectedPart !== null || selectedInstance !== null;
 
   // Sync proxy position from IR when selection/document changes (but not during drag)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!proxy || !hasTransformableSelection) return;
     if (isDraggingRef.current) return;
 
@@ -137,7 +139,9 @@ export function TransformGizmo({
       kernelEulerToDisplayQuat(t.rotation, proxy.quaternion);
       proxy.scale.set(t.scale.x, t.scale.y, t.scale.z);
     }
-  }, [proxy, selectedPart, selectedInstance, hasTransformableSelection, document]);
+    proxy.updateMatrixWorld();
+    invalidate();
+  }, [proxy, selectedPart, selectedInstance, hasTransformableSelection, document, invalidate]);
 
   // Handle dragging-changed event
   useEffect(() => {
@@ -179,6 +183,9 @@ export function TransformGizmo({
     };
   }, [proxy, orbitControls, setDraggingGizmo, setGizmoHovered]);
 
+  const hasSelectedPart = selectedPart !== null;
+  const hasSelectedInstance = selectedInstance !== null;
+
   // Handle transform changes during drag
   useEffect(() => {
     const controls = controlsRef.current;
@@ -189,7 +196,7 @@ export function TransformGizmo({
 
       const store = useDocumentStore.getState();
 
-      if (selectedPart) {
+      if (hasSelectedPart) {
         // Update part transform — convert display Y-up back to kernel Z-up
         if (transformMode === "translate") {
           store.setTranslation(
@@ -210,7 +217,7 @@ export function TransformGizmo({
             true,
           );
         }
-      } else if (selectedInstance) {
+      } else if (hasSelectedInstance) {
         // Update instance transform — convert display Y-up back to kernel Z-up
         store.setInstanceTransform(
           singleSelectedId,
@@ -226,13 +233,14 @@ export function TransformGizmo({
           true, // skipUndo
         );
       }
+      invalidate();
     };
 
     controls.addEventListener("objectChange", onObjectChange);
     return () => {
       controls.removeEventListener("objectChange", onObjectChange);
     };
-  }, [proxy, singleSelectedId, selectedPart, selectedInstance, transformMode]);
+  }, [proxy, singleSelectedId, hasSelectedPart, hasSelectedInstance, transformMode, invalidate]);
 
   if (!hasTransformableSelection) return null;
 

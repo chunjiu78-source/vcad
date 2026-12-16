@@ -28,7 +28,7 @@ export function PreviewMesh({ mesh }: PreviewMeshProps) {
   }, [mesh]);
 
   return (
-    <mesh>
+    <mesh raycast={() => null}>
       <bufferGeometry ref={geoRef} />
       <meshStandardMaterial
         color="#00d4ff"

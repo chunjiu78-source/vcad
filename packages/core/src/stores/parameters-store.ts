@@ -175,12 +175,27 @@ export function mergeParametersIntoDocument(
   parameters: Record<string, Parameter>,
   bindings: Bindings,
 ): Document {
+  const engineBindings: Bindings = {};
+  for (const [k, v] of Object.entries(bindings)) {
+    const colon = k.indexOf(":");
+    const fieldPath = colon >= 0 ? k.slice(colon + 1) : k;
+    // Sketch-constraint and feature-depth bindings are resolved in JS so WASM
+    // does not reject unknown IR field paths.
+    if (
+      k.startsWith("draft:") ||
+      fieldPath.startsWith("constraint.") ||
+      fieldPath.startsWith("feature.")
+    ) {
+      continue;
+    }
+    engineBindings[k] = v;
+  }
   const hasParams = Object.keys(parameters).length > 0;
-  const hasBindings = Object.keys(bindings).length > 0;
+  const hasBindings = Object.keys(engineBindings).length > 0;
   if (!hasParams && !hasBindings) return doc;
   return {
     ...doc,
     parameters: hasParams ? parameters : doc.parameters,
-    bindings: hasBindings ? bindings : doc.bindings,
+    bindings: hasBindings ? engineBindings : doc.bindings,
   };
 }

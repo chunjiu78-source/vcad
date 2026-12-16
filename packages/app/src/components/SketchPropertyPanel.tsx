@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Trash } from "@phosphor-icons/react/dist/ssr/Trash";
 import { Plus } from "@phosphor-icons/react/dist/ssr/Plus";
 import { ScrubInput } from "@/components/ui/scrub-input";
@@ -8,20 +8,31 @@ import { Tooltip } from "@/components/ui/tooltip";
 import {
   useSketchStore,
   useDocumentStore,
+  useParametersStore,
   useUiStore,
   useEngineStore,
   getSketchPlaneDirections,
-  chainClosedProfileSegments,
+  partitionSketchSegmentsAndRemap,
   formatDirection,
   negateDirection,
+  CONSTRAINT_SPECS,
+  getConstraintLabelKey,
+  getConstraintParamFields,
+  getConstraintParamValues,
+  splitSelectedSegmentsByKind,
+  isConstraintSelectionReady,
+  computeDefaultConstraintParams,
   t,
   tFmt,
   type PendingOperation,
   type SketchStore,
+  type ConstraintParamField,
 } from "@vcad/core";
-import type { SketchSegment2D, SketchConstraint } from "@vcad/ir";
+import type { EntityRef, SketchSegment2D, SketchConstraint } from "@vcad/ir";
 import { useNotificationStore } from "@/stores/notification-store";
 import { useLocaleStore } from "@/stores/locale-store";
+import { useFieldBinding } from "@/hooks/useFieldBinding";
+import { syncDependentParts } from "@/lib/associative-sync";
 import { analytics } from "@/lib/analytics";
 
 /* -------------------------------------------------------------------------- */
@@ -284,33 +295,102 @@ function getToolHelp(tool: SketchStore["tool"]): { label: string; hint: string }
 function ToolSection({
   tool,
   constraintTool,
+  segments,
   selectedSegments,
+  selectedPoints,
+  onApplyConstraint,
+  onClear,
 }: {
   tool: SketchStore["tool"];
   constraintTool: SketchStore["constraintTool"];
+  segments: SketchSegment2D[];
   selectedSegments: number[];
+  selectedPoints: EntityRef[];
+  onApplyConstraint: (params?: Record<string, number>) => boolean;
+  onClear: () => void;
 }) {
-  if (constraintTool !== "none") {
-    const required: Partial<Record<Exclude<SketchStore["constraintTool"], "none">, number>> = {
-      horizontal: 1,
-      vertical: 1,
-      length: 1,
-      parallel: 2,
-      perpendicular: 2,
-      equal: 2,
-      distance: 2,
-      fixed: 1,
-      coincident: 2,
-    };
-    const need = required[constraintTool] ?? 1;
-    const have = selectedSegments.length;
-    const ready = have === need;
+  const [paramValues, setParamValues] = useState<Record<string, number>>({});
+  const spec = constraintTool !== "none" ? CONSTRAINT_SPECS[constraintTool] : null;
+  const ready =
+    constraintTool !== "none"
+      ? isConstraintSelectionReady(constraintTool, segments, selectedPoints, selectedSegments)
+      : false;
+
+  useEffect(() => {
+    if (constraintTool === "none" || !ready) return;
+    setParamValues(
+      computeDefaultConstraintParams(
+        constraintTool,
+        segments,
+        selectedPoints,
+        selectedSegments,
+      ),
+    );
+  }, [constraintTool, ready, segments, selectedPoints, selectedSegments]);
+
+  if (spec && constraintTool !== "none") {
+    const { lines, circles } = splitSelectedSegmentsByKind(segments, selectedSegments);
+    const reqParts: string[] = [];
+    if (spec.needPoints > 0) {
+      const target = spec.allowTwoPoints ? "1-2" : String(spec.needPoints);
+      reqParts.push(`${t("sketch.pick.points")} ${selectedPoints.length}/${target}`);
+    }
+    if (spec.needLines > 0) {
+      reqParts.push(`${t("sketch.pick.lines")} ${lines.length}/${spec.needLines}`);
+    }
+    if (spec.needCircles > 0) {
+      reqParts.push(`${t("sketch.pick.circles")} ${circles.length}/${spec.needCircles}`);
+    }
+
     return (
-      <div className="flex items-center justify-between gap-2 text-[11px]">
-        <span className="capitalize text-text">{constraintTool}</span>
-        <StatusPill tone={ready ? "ok" : "warn"}>
-          {tFmt("sketch.selected_count", { have: String(have), need: String(need) })}
-        </StatusPill>
+      <div className="space-y-1.5 text-[11px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-text font-medium">
+            {t(spec.labelKey as Parameters<typeof t>[0])}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <StatusPill tone={ready ? "ok" : "warn"}>
+              {reqParts.join(" · ")}
+            </StatusPill>
+            <button
+              type="button"
+              onClick={onClear}
+              className="text-[10px] text-text-muted hover:text-text"
+            >
+              {t("sketch.clear")}
+            </button>
+          </div>
+        </div>
+        <div className="text-[10px] text-text-muted">
+          {t(spec.tipKey as Parameters<typeof t>[0])}
+        </div>
+        {ready && (
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            {spec.paramFields.map((field) => (
+              <ScrubInput
+                key={field.key}
+                label={PARAM_SYMBOLS[field.key] ?? field.key}
+                tooltip={t(field.labelKey as Parameters<typeof t>[0])}
+                value={paramValues[field.key] ?? 0}
+                min={field.min}
+                step={0.5}
+                unit={field.unit}
+                className="w-24"
+                onChange={(v) =>
+                  setParamValues((prev) => ({ ...prev, [field.key]: v }))
+                }
+              />
+            ))}
+            <Button
+              variant="default"
+              size="sm"
+              className="h-6 px-2 text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white"
+              onClick={() => onApplyConstraint(paramValues)}
+            >
+              {t("sketch.apply")}
+            </Button>
+          </div>
+        )}
       </div>
     );
   }
@@ -395,19 +475,69 @@ function EntitySection({
   );
 }
 
-function ConstraintSection({
+const PARAM_SYMBOLS: Record<string, string> = {
+  distance: "D",
+  length: "L",
+  radius: "R",
+  diameter: "Ø",
+  angleDeg: "∠",
+  x: "X",
+  y: "Y",
+  dx: "ΔX",
+  dy: "ΔY",
+};
+
+function ConstraintParamRow({
+  bindNodeId,
+  constraintIndex,
+  field,
+  value,
+  onUpdateParams,
+}: {
+  bindNodeId: number | string;
+  constraintIndex: number;
+  field: ConstraintParamField;
+  value: number;
+  onUpdateParams: (index: number, values: Record<string, number>) => void;
+}) {
+  const bind = useFieldBinding(bindNodeId, `constraint.${constraintIndex}.${field.key}`);
+  return (
+    <ScrubInput
+      label={PARAM_SYMBOLS[field.key] ?? field.key}
+      tooltip={t(field.labelKey as Parameters<typeof t>[0])}
+      value={value}
+      min={field.min}
+      step={field.unit === "deg" ? 1 : 0.5}
+      unit={field.unit}
+      onChange={(v) => onUpdateParams(constraintIndex, { [field.key]: v })}
+      {...bind}
+    />
+  );
+}
+
+export function ConstraintSection({
   constraint,
   index,
+  bindNodeId = "draft",
+  onUpdateParams,
   onRemove,
 }: {
   constraint: SketchConstraint;
   index: number;
+  bindNodeId?: number | string;
+  onUpdateParams: (index: number, values: Record<string, number>) => void;
   onRemove: (index: number) => void;
 }) {
+  const fields = getConstraintParamFields(constraint);
+  const values = getConstraintParamValues(constraint);
+  const title = t(getConstraintLabelKey(constraint) as Parameters<typeof t>[0]);
+
   return (
-    <div className="space-y-1">
+    <div className="space-y-1.5">
       <div className="flex items-center justify-between text-[11px]">
-        <span className="text-text">{constraint.type} {index + 1}</span>
+        <span className="text-text font-medium">
+          {title} #{index + 1}
+        </span>
         <Tooltip content={t("tree.sketch.delete_constraint")} side="top">
           <button
             type="button"
@@ -419,9 +549,24 @@ function ConstraintSection({
           </button>
         </Tooltip>
       </div>
-      <pre className="text-[9px] text-text-muted whitespace-pre-wrap leading-tight">
-        {JSON.stringify(constraint, null, 2)}
-      </pre>
+      {fields.length > 0 ? (
+        <div className="space-y-1">
+          {fields.map((field) => (
+            <ConstraintParamRow
+              key={field.key}
+              bindNodeId={bindNodeId}
+              constraintIndex={index}
+              field={field}
+              value={values[field.key] ?? 0}
+              onUpdateParams={onUpdateParams}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="text-[10px] text-text-muted">
+          {t("sketch.geometric_constraint")}
+        </div>
+      )}
     </div>
   );
 }
@@ -438,9 +583,14 @@ export function SketchPropertyPanel() {
   const segments = useSketchStore((s) => s.segments);
   const constraints = useSketchStore((s) => s.constraints);
   const selectedSegments = useSketchStore((s) => s.selectedSegments);
+  const selectedPoints = useSketchStore((s) => s.selectedPoints);
   const selectedConstraintIndex = useSketchStore((s) => s.selectedConstraintIndex);
+  const applyActiveConstraint = useSketchStore((s) => s.applyActiveConstraint);
   const pendingOperation = useSketchStore((s) => s.pendingOperation);
   const editingPartId = useSketchStore((s) => s.editingPartId);
+  const referenceSegmentIndices = useSketchStore((s) => s.referenceSegmentIndices);
+  const externalRefs = useSketchStore((s) => s.externalRefs);
+  const pendingFaceAttachment = useSketchStore((s) => s.pendingFaceAttachment);
   const profiles = useSketchStore((s) => s.profiles);
   const plane = useSketchStore((s) => s.plane);
   const origin = useSketchStore((s) => s.origin);
@@ -451,6 +601,7 @@ export function SketchPropertyPanel() {
   const removeSelectedSegments = useSketchStore((s) => s.removeSelectedSegments);
   const removeConnectedLoop = useSketchStore((s) => s.removeConnectedLoop);
   const removeConstraint = useSketchStore((s) => s.removeConstraint);
+  const updateConstraintParams = useSketchStore((s) => s.updateConstraintParams);
   const setSelectedConstraint = useSketchStore((s) => s.setSelectedConstraint);
   const exitSketchMode = useSketchStore((s) => s.exitSketchMode);
   const clearOperation = useSketchStore((s) => s.clearOperation);
@@ -517,16 +668,52 @@ export function SketchPropertyPanel() {
         return;
       }
 
+      const partitioned = partitionSketchSegmentsAndRemap(
+        segments,
+        referenceSegmentIndices,
+        constraints,
+      );
+      const solidSegments = partitioned.closed
+        ? partitioned.orderedSolidSegments
+        : partitioned.solidSegments;
+
       if (pendingOperation.kind === "extrude" || pendingOperation.kind === "revolve" || pendingOperation.kind === "sweep") {
-        const check = chainClosedProfileSegments(segments);
-        if (!check.closed) {
-          const gapText = Number.isFinite(check.maxGap)
-            ? `（缺口 ${check.maxGap.toFixed(2)} mm）`
+        if (solidSegments.length === 0 || !partitioned.closed) {
+          const gapText = Number.isFinite(partitioned.maxGap)
+            ? `（缺口 ${partitioned.maxGap.toFixed(2)} mm）`
             : "";
           addToast(`草图轮廓未闭合${gapText}，请首尾连接后再生成`, "error");
           return;
         }
       }
+
+      const persistAssociativeData = (partId: string) => {
+        const docStore = useDocumentStore.getState();
+        docStore.persistSketchConstraints(partId, partitioned.remappedConstraints);
+        if (pendingFaceAttachment) {
+          docStore.setSketchFaceAttachment(partId, pendingFaceAttachment);
+        }
+        const orderedRefs = partitioned.keptRefOrder
+          .map((origIdx) => externalRefs[referenceSegmentIndices.indexOf(origIdx)])
+          .filter((r): r is NonNullable<typeof r> => r != null);
+        docStore.setSketchExternalRefs(partId, orderedRefs);
+
+        // Transfer draft parameter bindings onto the real Sketch2D node
+        const createdPart = docStore.parts.find((p) => p.id === partId) as
+          | { sketchNodeId?: number }
+          | undefined;
+        const sketchNodeId = createdPart?.sketchNodeId;
+        if (sketchNodeId != null) {
+          const paramStore = useParametersStore.getState();
+          for (const [k, expr] of Object.entries(paramStore.bindings)) {
+            if (k.startsWith("draft:constraint.")) {
+              const fp = k.slice("draft:".length);
+              paramStore.removeBinding("draft", fp);
+              paramStore.setBinding(sketchNodeId, fp, expr);
+            }
+          }
+        }
+      };
 
       try {
         if (editingPartId) {
@@ -534,14 +721,13 @@ export function SketchPropertyPanel() {
             editingPartId,
             plane,
             origin,
-            segments,
+            solidSegments,
             pendingOperation,
           );
           if (ok) {
             select(editingPartId);
-            useDocumentStore
-              .getState()
-              .persistSketchConstraints(editingPartId, constraints);
+            persistAssociativeData(editingPartId);
+            syncDependentParts(editingPartId);
             analytics.sketchCompleted(constraints.length);
             addToast(t("sketch.updated_feature"), "success");
           } else {
@@ -557,16 +743,14 @@ export function SketchPropertyPanel() {
             z: normal.z * depth,
           };
           const twistRad = (pendingOperation.twistDeg * Math.PI) / 180;
-          const partId = addExtrude(plane, origin, segments, direction, {
+          const partId = addExtrude(plane, origin, solidSegments, direction, {
             twist_angle: Math.abs(pendingOperation.twistDeg) > 0.01 ? twistRad : undefined,
             scale_end:
               Math.abs(pendingOperation.scaleEnd - 1.0) > 0.01 ? pendingOperation.scaleEnd : undefined,
           });
           if (partId) {
             select(partId);
-            // Constraints outlive the session: persist them on the document
-            // anchored at the new sketch node (reload/receipts/parameters).
-            useDocumentStore.getState().persistSketchConstraints(partId, constraints);
+            persistAssociativeData(partId);
             analytics.extrudeApplied();
             analytics.sketchCompleted(constraints.length);
             addToast("Created Extrude", "success");
@@ -579,10 +763,10 @@ export function SketchPropertyPanel() {
           const axisDir = pendingOperation.flip
             ? { x: -x_dir.x, y: -x_dir.y, z: -x_dir.z }
             : x_dir;
-          const partId = addRevolve(plane, origin, segments, origin, axisDir, pendingOperation.angleDeg);
+          const partId = addRevolve(plane, origin, solidSegments, origin, axisDir, pendingOperation.angleDeg);
           if (partId) {
             select(partId);
-            useDocumentStore.getState().persistSketchConstraints(partId, constraints);
+            persistAssociativeData(partId);
             analytics.sketchCompleted(constraints.length);
             addToast("Created Revolve", "success");
           } else {
@@ -609,9 +793,12 @@ export function SketchPropertyPanel() {
                   height: pendingOperation.height,
                   turns: pendingOperation.turns,
                 };
-          const partId = addSweep(plane, origin, segments, path);
+          const partId = addSweep(plane, origin, solidSegments, path);
           if (partId) {
             select(partId);
+            if (pendingOperation.pathType === "line") {
+              persistAssociativeData(partId);
+            }
             analytics.sketchCompleted(constraints.length);
             addToast("Created Sweep", "success");
           } else {
@@ -660,6 +847,9 @@ export function SketchPropertyPanel() {
     plane,
     origin,
     segments,
+    referenceSegmentIndices,
+    externalRefs,
+    pendingFaceAttachment,
     constraints,
     constraints.length,
     addExtrude,
@@ -692,6 +882,16 @@ export function SketchPropertyPanel() {
         <ConstraintSection
           constraint={selectedConstraint}
           index={selectedConstraintIndex!}
+          bindNodeId={
+            editingPartId
+              ? ((useDocumentStore
+                  .getState()
+                  .parts.find((p) => p.id === editingPartId) as
+                  | { sketchNodeId?: number }
+                  | undefined)?.sketchNodeId ?? "draft")
+              : "draft"
+          }
+          onUpdateParams={updateConstraintParams}
           onRemove={(i) => {
             removeConstraint(i);
             setSelectedConstraint(null);
@@ -735,7 +935,11 @@ export function SketchPropertyPanel() {
         <ToolSection
           tool={tool}
           constraintTool={constraintTool}
+          segments={segments}
           selectedSegments={selectedSegments}
+          selectedPoints={selectedPoints}
+          onApplyConstraint={applyActiveConstraint}
+          onClear={clearSelection}
         />
       )}
     </div>

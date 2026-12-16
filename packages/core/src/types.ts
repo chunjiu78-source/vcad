@@ -1,4 +1,4 @@
-import type { NodeId, Vec2, Vec3, SketchSegment2D, SketchConstraint } from "@vcad/ir";
+import type { NodeId, Vec2, Vec3, SketchSegment2D, SketchConstraint, EntityRef } from "@vcad/ir";
 import { vec3Cross, vec3Normalize } from "@vcad/ir";
 
 export type PrimitiveKind = "cube" | "cylinder" | "sphere";
@@ -385,18 +385,73 @@ export type Theme = "system" | "dark" | "light";
 /** Constraint tool types */
 export type ConstraintTool =
   | "none"
-  | "horizontal"
-  | "vertical"
-  | "distance"
   | "coincident"
+  | "pointOnLine"
   | "parallel"
   | "perpendicular"
-  | "length"
+  | "horizontal"
+  | "vertical"
+  | "tangent"
+  | "equal"
+  | "equalRadius"
+  | "concentric"
   | "fixed"
-  | "equal";
+  | "offsetCoincident"
+  | "pointOnCircle"
+  | "lineThroughCenter"
+  | "midpoint"
+  | "symmetric"
+  | "distance"
+  | "pointLineDistance"
+  | "lineLineDistance"
+  | "angle"
+  | "radius"
+  | "length"
+  | "horizontalDistance"
+  | "verticalDistance"
+  | "diameter";
 
 /** Constraint status for visual feedback */
 export type ConstraintStatus = "under" | "solved" | "over" | "error" | "pending";
+
+/** Associative attachment binding a Sketch2D plane onto a 3D part face. */
+export interface SketchFaceAttachment {
+  targetPartId: string;
+  anchorMode: "extrude-top-cap" | "extrude-bottom-cap" | "cube-face" | "cylinder-cap" | "local-surface";
+  localOrigin: Vec3;
+  localXDir: Vec3;
+  localYDir: Vec3;
+  localNormal: Vec3;
+  cubeAxis?: "x" | "y" | "z";
+  cubeSign?: 1 | -1;
+}
+
+/** External 3D edge/vertex projected into a Sketch2D as a pinned reference segment. */
+export interface SketchExternalRef {
+  targetPartId: string;
+  kind: "edge" | "vertex";
+  /** Endpoints in `targetPartId` local coordinates (for vertex refs, localStart === localEnd). */
+  localStart: Vec3;
+  localEnd: Vec3;
+  /** Optional normalized coordinates [-0.5..0.5] when targeting a Cube primitive, so Cube resizes track corners. */
+  cubeNormStart?: Vec3;
+  cubeNormEnd?: Vec3;
+}
+
+/** Persistent 3D distance constraint between two parallel planar faces on two parts. */
+export interface ParallelFaceLink {
+  id: string;
+  partIdA: string;
+  partIdB: string;
+  /** Plane normal in partA local space. */
+  localNormalA: Vec3;
+  /** Anchor point on face A in partA local space. */
+  localOriginA: Vec3;
+  /** Anchor point on face B in partB local space. */
+  localOriginB: Vec3;
+  /** Target perpendicular distance (signed along world normal A -> B, non-negative magnitude). */
+  distance: number;
+}
 
 /** Sketch editing state */
 export interface SketchState {
@@ -418,6 +473,8 @@ export interface SketchState {
   points: Vec2[];
   /** Selected segment indices (for applying constraints) */
   selectedSegments: number[];
+  /** Selected point entity references (endpoints / circle centers) */
+  selectedPoints: EntityRef[];
   /** Whether sketch is solved (constraints satisfied) */
   solved: boolean;
   /** Visual feedback status for constraints */

@@ -160,7 +160,11 @@ function useSelectionBox(partIdSet: Set<string>): THREE.Box3 | null {
 function LocalSelection() {
   const selectedPartIds = useUiStore((s) => s.selectedPartIds);
   const box = useSelectionBox(selectedPartIds);
+  const invalidate = useThree((s) => s.invalidate);
   const { isDark } = useTheme();
+  useEffect(() => {
+    invalidate();
+  }, [box, invalidate]);
   if (!box) return null;
   const accentColor = isDark ? ACCENT_DARK : ACCENT_LIGHT;
   return <BoundingBoxLines box={box} color={accentColor} opacity={0.5} />;

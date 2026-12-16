@@ -28,6 +28,9 @@ export type {
   AxisAlignedPlane,
   ArbitraryPlane,
   FaceInfo,
+  SketchFaceAttachment,
+  SketchExternalRef,
+  ParallelFaceLink,
   SelectionItem,
   SelectionFilter,
   SelectionFilterOption,
@@ -124,7 +127,7 @@ export type {
   FocusZone,
 } from "./stores/ui-store.js";
 
-export { useSketchStore, defaultPendingOperation } from "./stores/sketch-store.js";
+export { useSketchStore, defaultPendingOperation, withImplicitCornerCoincidences } from "./stores/sketch-store.js";
 export type { SketchStore, ProfileSnapshot, SketchExitStatus, PendingOperation } from "./stores/sketch-store.js";
 
 export { useEngineStore } from "./stores/engine-store.js";
@@ -319,19 +322,47 @@ export {
   intersectRay,
   snapPoint,
   hitTestSegments,
+  hitTestSegmentsByKind,
+  hitTestPoint,
+  resolveEntityRefPoint,
+  entityRefEquals,
   buildRectangle,
   buildCircle,
   computeCircleSegments,
   chainClosedProfileSegments,
+  remapConstraintsForChainedSegments,
+  partitionSketchSegmentsAndRemap,
   normalizeSegmentsForHelixSweep,
   computeSketchBounds,
 } from "./sketch-math.js";
+export {
+  CONSTRAINT_SPECS,
+  ALL_CONSTRAINT_TOOLS,
+  splitSelectedSegmentsByKind,
+  isConstraintSelectionReady,
+  computeDefaultConstraintParams,
+  getConstraintLabelKey,
+  getConstraintParamFields,
+  getConstraintParamValues,
+  withUpdatedConstraintParams,
+  reconcileConstraintsWithSegments,
+  reconcileConstraintsWithDiff,
+} from "./sketch-constraints-meta.js";
+export type {
+  ActiveConstraintTool,
+  ConstraintCategory,
+  ConstraintParamField,
+  ConstraintToolSpec,
+} from "./sketch-constraints-meta.js";
+export { solveSketchSegmentsJS, isWasmSupportedConstraint } from "./sketch-solver.js";
+export type { JsSolveResult } from "./sketch-solver.js";
 export type {
   PlaneBasis,
   SnapOptions,
   SnapResult,
   SketchBounds2D,
   CircleSegmentOptions,
+  ChainedSegmentMapping,
   ChainedProfileResult,
   HelixSweepNormalizeOptions,
 } from "./sketch-math.js";

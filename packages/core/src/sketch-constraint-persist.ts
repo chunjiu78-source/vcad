@@ -63,6 +63,7 @@ export function sketchConstraintToDesign(
         b: segmentAnchor(node, c.line),
       };
     case "Parallel":
+    case "LineLineDistance":
       return {
         type: "parallel",
         a: segmentAnchor(node, c.lineA),
@@ -98,8 +99,37 @@ export function sketchConstraintToDesign(
         b: segmentAnchor(node, c.lineB),
         value: c.angleDeg,
       };
+    case "PointOnLine": {
+      const point = pointAnchor(node, c.point);
+      return point
+        ? { type: "pointOnEdge", point, edge: segmentAnchor(node, c.line) }
+        : null;
+    }
+    case "Concentric":
+      return {
+        type: "concentric",
+        a: segmentAnchor(node, c.circleA),
+        b: segmentAnchor(node, c.circleB),
+      };
+    case "Symmetric": {
+      const a = pointAnchor(node, c.pointA);
+      const b = pointAnchor(node, c.pointB);
+      return a && b
+        ? { type: "symmetric", a, b, axis: segmentAnchor(node, c.axis) }
+        : null;
+    }
+    case "HorizontalDistance": {
+      if (c.pointB) return null;
+      const a = pointAnchor(node, c.point);
+      return a ? { type: "horizontalDistance", a, value: c.x } : null;
+    }
+    case "VerticalDistance": {
+      if (c.pointB) return null;
+      const a = pointAnchor(node, c.point);
+      return a ? { type: "verticalDistance", a, value: c.y } : null;
+    }
     case "Radius":
-      return null; // no document-level radius kind yet
+      return null; // no document-level radius kind yet; stored in sketchConstraintsByNode
     default:
       return null;
   }
@@ -244,6 +274,42 @@ export function designConstraintsToSketch(
         const val = Number(k.value);
         if (pointA && pointB && Number.isFinite(val)) {
           out.push({ type: "Distance", pointA, pointB, distance: val });
+        }
+        break;
+      }
+      case "pointOnEdge": {
+        const point = anchorToEntityRef(k.point, segments);
+        if (point && k.edge.kind === "sketchSegment") {
+          out.push({ type: "PointOnLine", point, line: k.edge.segment });
+        }
+        break;
+      }
+      case "concentric":
+        if (k.a.kind === "sketchSegment" && k.b.kind === "sketchSegment") {
+          out.push({ type: "Concentric", circleA: k.a.segment, circleB: k.b.segment });
+        }
+        break;
+      case "symmetric": {
+        const pointA = anchorToEntityRef(k.a, segments);
+        const pointB = anchorToEntityRef(k.b, segments);
+        if (pointA && pointB && k.axis.kind === "sketchSegment") {
+          out.push({ type: "Symmetric", pointA, pointB, axis: k.axis.segment });
+        }
+        break;
+      }
+      case "horizontalDistance": {
+        const point = anchorToEntityRef(k.a, segments);
+        const val = Number(k.value);
+        if (point && Number.isFinite(val)) {
+          out.push({ type: "HorizontalDistance", point, x: val });
+        }
+        break;
+      }
+      case "verticalDistance": {
+        const point = anchorToEntityRef(k.a, segments);
+        const val = Number(k.value);
+        if (point && Number.isFinite(val)) {
+          out.push({ type: "VerticalDistance", point, y: val });
         }
         break;
       }

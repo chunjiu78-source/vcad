@@ -19,8 +19,8 @@ function BackButton() {
 import { Tooltip } from "@/components/ui/tooltip";
 import { ScrubInput } from "@/components/ui/scrub-input";
 import { useFieldBinding } from "@/hooks/useFieldBinding";
-import { useDocumentStore, useUiStore, useEngineStore, useSimulationStore, isPrimitivePart, isBooleanPart, isSweepPart, isEmbroideryPatternPart, isStitchPart, isPcbBoardPart, isExtrudePart, isRevolvePart, isFilletPart, isChamferPart, isShellPart, isLinearPatternPart, isCircularPatternPart, isLoftPart, isTextPart, isMirrorPart, f64, vec3, bool, t, tFmt } from "@vcad/core";
-import type { SelectionItem } from "@vcad/core";
+import { useDocumentStore, useUiStore, useEngineStore, useSimulationStore, isPrimitivePart, isBooleanPart, isSweepPart, isEmbroideryPatternPart, isStitchPart, isPcbBoardPart, isExtrudePart, isRevolvePart, isFilletPart, isChamferPart, isShellPart, isLinearPatternPart, isCircularPatternPart, isLoftPart, isTextPart, isMirrorPart, f64, vec3, bool, getConstraintLabelKey, getConstraintParamFields, getConstraintParamValues, t, tFmt } from "@vcad/core";
+import type { SelectionItem, ConstraintParamField } from "@vcad/core";
 import { Vector3 } from "three";
 import { findCoplanarTriangles, getEdgeEndpoints, getVertex } from "@/lib/sub-feature-geometry";
 import { useLocaleStore } from "@/stores/locale-store";
@@ -30,6 +30,11 @@ import { useEmbroideryStore } from "@/stores/embroidery-store";
 import type { PartInfo, PrimitivePartInfo, BooleanPartInfo, BooleanType, SweepPartInfo, ExtrudePartInfo, RevolvePartInfo, FilletPartInfo, ChamferPartInfo, ShellPartInfo, LinearPatternPartInfo, CircularPatternPartInfo, LoftPartInfo, TextPartInfo, MirrorPartInfo } from "@vcad/core";
 import type { Vec3, PartInstance, Joint, JointKind } from "@vcad/ir";
 import { identityTransform } from "@vcad/ir";
+import { updatePartSketchConstraint } from "@/lib/edit-feature-sketch";
+import {
+  inspectParallelFaces,
+  applyParallelFacesDistance,
+} from "@/lib/parallel-faces";
 import { cn } from "@/lib/utils";
 import { MaterialSelector, InstanceMaterialSelector } from "@/components/materials";
 import { useVolumeCalculation } from "@/hooks/useVolumeCalculation";
@@ -356,6 +361,8 @@ function SweepProperties({ part }: { part: SweepPartInfo }) {
         </button>
       </div>
 
+      <FeatureSketchDimensions part={part} />
+
       {/* Path info */}
       <div>
         <SectionHeader tooltip="Path curve for sweep">Path</SectionHeader>
@@ -544,6 +551,9 @@ function ExtrudeProperties({ part }: { part: ExtrudePartInfo }) {
   const document = useDocumentStore((s) => s.document);
   const setFeatureParam = useDocumentStore((s) => s.setFeatureParam);
   const scrub = useScrubDragging();
+  const bindDepth = useFieldBinding(part.extrudeNodeId, "feature.depth");
+  const bindTwist = useFieldBinding(part.extrudeNodeId, "feature.twist_deg");
+  const bindScale = useFieldBinding(part.extrudeNodeId, "scale_end");
 
   const node = document.nodes[String(part.extrudeNodeId)];
   if (!node || node.op.type !== "Extrude") return null;
@@ -565,6 +575,8 @@ function ExtrudeProperties({ part }: { part: ExtrudePartInfo }) {
         </button>
       </div>
 
+      <FeatureSketchDimensions part={part} />
+
       <div>
         <SectionHeader tooltip="Extrusion depth along direction vector">{t("panel.section.depth")}</SectionHeader>
         <ScrubInput
@@ -574,6 +586,7 @@ function ExtrudeProperties({ part }: { part: ExtrudePartInfo }) {
           onChange={(v) => setFeatureParam(part.id, "depth", f64(v))}
           unit="mm"
           {...scrub}
+          {...bindDepth}
         />
       </div>
 
@@ -586,6 +599,7 @@ function ExtrudeProperties({ part }: { part: ExtrudePartInfo }) {
           onChange={(v) => setFeatureParam(part.id, "twist_angle", f64(v * (Math.PI / 180)))}
           unit="°"
           {...scrub}
+          {...bindTwist}
         />
       </div>
 
@@ -598,6 +612,7 @@ function ExtrudeProperties({ part }: { part: ExtrudePartInfo }) {
           step={0.1}
           onChange={(v) => setFeatureParam(part.id, "scale_end", f64(v))}
           {...scrub}
+          {...bindScale}
         />
       </div>
     </div>
@@ -608,6 +623,7 @@ function RevolveProperties({ part }: { part: RevolvePartInfo }) {
   const document = useDocumentStore((s) => s.document);
   const setFeatureParam = useDocumentStore((s) => s.setFeatureParam);
   const scrub = useScrubDragging();
+  const bindAngle = useFieldBinding(part.revolveNodeId, "angle_deg");
 
   const node = document.nodes[String(part.revolveNodeId)];
   if (!node || node.op.type !== "Revolve") return null;
@@ -627,6 +643,8 @@ function RevolveProperties({ part }: { part: RevolvePartInfo }) {
         </button>
       </div>
 
+      <FeatureSketchDimensions part={part} />
+
       <div>
         <SectionHeader tooltip="Angle of revolution (degrees)">{t("panel.section.angle")}</SectionHeader>
         <ScrubInput
@@ -638,6 +656,7 @@ function RevolveProperties({ part }: { part: RevolvePartInfo }) {
           onChange={(v) => setFeatureParam(part.id, "angle_deg", f64(v))}
           unit="°"
           {...scrub}
+          {...bindAngle}
         />
       </div>
 
@@ -721,6 +740,106 @@ function ShellProperties({ part }: { part: ShellPartInfo }) {
         unit="mm"
         {...scrub}
       />
+    </div>
+  );
+}
+
+const SKETCH_PARAM_SYMBOLS: Record<string, string> = {
+  distance: "D",
+  length: "L",
+  radius: "R",
+  diameter: "Ø",
+  angleDeg: "∠",
+  x: "X",
+  y: "Y",
+  dx: "ΔX",
+  dy: "ΔY",
+};
+
+function FeatureConstraintParamRow({
+  partId,
+  sketchNodeId,
+  constraintIndex,
+  field,
+  value,
+  scrub,
+}: {
+  partId: string;
+  sketchNodeId: number | undefined;
+  constraintIndex: number;
+  field: ConstraintParamField;
+  value: number;
+  scrub: ReturnType<typeof useScrubDragging>;
+}) {
+  const bind = useFieldBinding(sketchNodeId, `constraint.${constraintIndex}.${field.key}`);
+  return (
+    <ScrubInput
+      label={SKETCH_PARAM_SYMBOLS[field.key] ?? field.key}
+      tooltip={t(field.labelKey as Parameters<typeof t>[0])}
+      value={value}
+      min={field.min}
+      step={field.unit === "deg" ? 1 : 0.5}
+      unit={field.unit}
+      onChange={(v) => updatePartSketchConstraint(partId, constraintIndex, { [field.key]: v })}
+      {...scrub}
+      {...bind}
+    />
+  );
+}
+
+export function FeatureSketchDimensions({ part }: { part: PartInfo }) {
+  useDocumentStore((s) => s.document);
+  useDocumentStore((s) => s.sketchConstraintsByNode);
+  const attachment = useDocumentStore((s) => s.getSketchFaceAttachmentForPart(part.id));
+  const setSketchFaceAttachment = useDocumentStore((s) => s.setSketchFaceAttachment);
+  const scrub = useScrubDragging();
+
+  const sketchNodeId = (part as { sketchNodeId?: number }).sketchNodeId;
+  const constraints = useDocumentStore.getState().getSketchConstraintsForPart(part.id);
+  const editable = constraints
+    .map((constraint, index) => ({
+      constraint,
+      index,
+      fields: getConstraintParamFields(constraint),
+      values: getConstraintParamValues(constraint),
+    }))
+    .filter((item) => item.fields.length > 0);
+
+  if (editable.length === 0 && !attachment) return null;
+
+  return (
+    <div className="space-y-1.5">
+      {attachment && (
+        <div className="flex items-center justify-between text-[10px] text-sky-300 bg-sky-500/10 border border-sky-500/30 px-2 py-1">
+          <span>{t("panel.faces.locked_badge")}: {attachment.anchorMode}</span>
+          <button
+            type="button"
+            onClick={() => setSketchFaceAttachment(part.id, null)}
+            className="text-text-muted hover:text-text"
+          >
+            {t("panel.faces.unlock")}
+          </button>
+        </div>
+      )}
+      {editable.length > 0 && <SectionHeader>{t("panel.section.sketch_dimensions")}</SectionHeader>}
+      {editable.map(({ constraint, index, fields, values }) => (
+        <div key={index} className="space-y-0.5">
+          <div className="text-[10px] text-text-muted">
+            {t(getConstraintLabelKey(constraint) as Parameters<typeof t>[0])} #{index + 1}
+          </div>
+          {fields.map((field) => (
+            <FeatureConstraintParamRow
+              key={field.key}
+              partId={part.id}
+              sketchNodeId={sketchNodeId}
+              constraintIndex={index}
+              field={field}
+              value={values[field.key] ?? 0}
+              scrub={scrub}
+            />
+          ))}
+        </div>
+      ))}
     </div>
   );
 }
@@ -1616,6 +1735,100 @@ function Separator() {
   return <span className="text-text-muted/40 shrink-0">›</span>;
 }
 
+function ParallelFacesInspector({
+  itemA,
+  itemB,
+}: {
+  itemA: Extract<SelectionItem, { kind: "face" }>;
+  itemB: Extract<SelectionItem, { kind: "face" }>;
+}) {
+  useEngineStore((s) => s.scene);
+  useDocumentStore((s) => s.parallelFaceLinks);
+  const clearSelection = useUiStore((s) => s.clearSelection);
+  const removeParallelFaceLink = useDocumentStore((s) => s.removeParallelFaceLink);
+  const addToast = useNotificationStore((s) => s.addToast);
+
+  const info = inspectParallelFaces(
+    itemA.partId,
+    itemA.faceIndex,
+    itemB.partId,
+    itemB.faceIndex,
+  );
+  const [lockLink, setLockLink] = useState(true);
+
+  return (
+    <div className={cn("w-full flex flex-col bg-surface", "h-full")}>
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/40 px-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <BackButton />
+          <span className="text-xs font-medium text-text truncate">
+            {t("panel.faces.parallel_distance")}
+          </span>
+        </div>
+        <button
+          onClick={clearSelection}
+          className="flex h-6 w-6 items-center justify-center text-text-muted hover:text-text hover:bg-hover"
+          aria-label="Clear selection"
+        >
+          <X size={12} />
+        </button>
+      </div>
+      <div className="px-3 py-2 space-y-2 text-xs text-text">
+        {!info || !info.parallel ? (
+          <div className="text-[11px] text-amber-400">
+            {t("panel.faces.not_parallel")}
+          </div>
+        ) : (
+          <>
+            <ScrubInput
+              label="D"
+              value={Math.round(info.distance * 1000) / 1000}
+              min={0}
+              step={0.5}
+              unit="mm"
+              onChange={(v) => {
+                const res = applyParallelFacesDistance(
+                  itemA.partId,
+                  itemA.faceIndex,
+                  itemB.partId,
+                  itemB.faceIndex,
+                  v,
+                  { lockLink: !info.samePart && lockLink },
+                );
+                if (!res.ok && res.reason) {
+                  addToast(res.reason, "error");
+                }
+              }}
+            />
+            {!info.samePart && (
+              <label className="flex items-center gap-1.5 text-[11px] text-text-muted cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={lockLink}
+                  onChange={(e) => setLockLink(e.target.checked)}
+                />
+                <span>{t("panel.faces.lock_distance")}</span>
+              </label>
+            )}
+            {info.existingLinkId && (
+              <div className="flex items-center justify-between text-[10px] text-sky-300 bg-sky-500/10 border border-sky-500/30 px-2 py-1">
+                <span>{t("panel.faces.locked_badge")}</span>
+                <button
+                  type="button"
+                  onClick={() => removeParallelFaceLink(info.existingLinkId!)}
+                  className="text-text-muted hover:text-text"
+                >
+                  {t("panel.faces.unlock")}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function PropertyPanel() {
   const selectedPartIds = useUiStore((s) => s.selectedPartIds);
   const selection = useUiStore((s) => s.selection);
@@ -1655,6 +1868,14 @@ export function PropertyPanel() {
   // Multi-select of sub-features falls through to the part panel below
   // (which collapses to "N parts selected" anyway).
   const firstItem = selection[0];
+  const secondItem = selection[1];
+  if (
+    selection.length === 2 &&
+    firstItem?.kind === "face" &&
+    secondItem?.kind === "face"
+  ) {
+    return <ParallelFacesInspector itemA={firstItem} itemB={secondItem} />;
+  }
   if (
     selection.length === 1 &&
     firstItem &&

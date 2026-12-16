@@ -15,7 +15,7 @@ import {
   chainClosedProfileSegments,
   normalizeSegmentsForHelixSweep,
 } from "../sketch-math.js";
-import { mergeSketchConstraints } from "../sketch-constraint-persist.js";
+import { mergeSketchConstraints, designConstraintsToSketch } from "../sketch-constraint-persist.js";
 import type {
   Bindings,
   DesignConstraint,
@@ -63,6 +63,9 @@ import type {
   EmbroideryPatternPartInfo,
   PcbBoardPartInfo,
   SketchPlane,
+  SketchFaceAttachment,
+  SketchExternalRef,
+  ParallelFaceLink,
 } from "../types.js";
 import {
   isExtrudePart,
@@ -235,6 +238,17 @@ export interface DocumentState {
 
   /** Loon source code — non-null when document was loaded from loon format. */
   loonSource: string | null;
+
+  /** Full 24-constraint session cache keyed by Sketch2D node id so constraints
+   *  beyond the CRDT DesignConstraint subset (e.g. Radius/Diameter/Tangent)
+   *  survive feature creation and re-editing. */
+  sketchConstraintsByNode: Record<number, SketchConstraint[]>;
+  /** Associative face attachments keyed by child Sketch2D node id. */
+  sketchFaceAttachments: Record<number, SketchFaceAttachment>;
+  /** External 3D edge/vertex references keyed by Sketch2D node id. */
+  sketchExternalRefs: Record<number, SketchExternalRef[]>;
+  /** Persistent 3D parallel face distance links between parts. */
+  parallelFaceLinks: ParallelFaceLink[];
 
   // --------------- CRDT engine ---------------
   /** The CRDT engine instance, or null if not yet initialized. */
@@ -544,6 +558,15 @@ export interface DocumentState {
   /** Persist a committed sketch's session constraints onto the document,
    *  anchored at its sketch node (replaces prior constraints for that node). */
   persistSketchConstraints: (partId: string, session: SketchConstraint[]) => void;
+  /** Retrieve session-level sketch constraints for an Extrude/Revolve/Sweep part. */
+  getSketchConstraintsForPart: (partId: string) => SketchConstraint[];
+  setSketchFaceAttachment: (partId: string, attachment: SketchFaceAttachment | null) => void;
+  getSketchFaceAttachmentForPart: (partId: string) => SketchFaceAttachment | null;
+  setSketchExternalRefs: (partId: string, refs: SketchExternalRef[]) => void;
+  getSketchExternalRefsForPart: (partId: string) => SketchExternalRef[];
+  addParallelFaceLink: (link: Omit<ParallelFaceLink, "id">) => ParallelFaceLink;
+  updateParallelFaceLinkDistance: (id: string, distance: number) => void;
+  removeParallelFaceLink: (id: string) => void;
   /** Append a design constraint (id auto-assigned) and re-solve. */
   addDesignConstraint: (constraint: Omit<DesignConstraint, "id">) => DesignConstraintSolveReport | null;
   /** Remove a design constraint by id. Geometry stays where it is. */
@@ -911,6 +934,209 @@ function getPcbBoardFeatureId(state: DocumentState): string {
   return pcb?.id ?? "";
 }
 
+const ASSOCIATIVE_META_KEY = "associativeMeta";
+
+interface AssociativeMetaV1 {
+  version: 1;
+  sketchConstraintsByPart?: Record<string, SketchConstraint[]>;
+  sketchFaceAttachmentsByPart?: Record<string, SketchFaceAttachment>;
+  sketchExternalRefsByPart?: Record<string, SketchExternalRef[]>;
+  parallelFaceLinks?: ParallelFaceLink[];
+}
+
+interface OrderedFeatureEntry {
+  id: string;
+  kind: string;
+  params?: Record<string, unknown>;
+}
+
+function emptyAssociativeState(): Pick<
+  DocumentState,
+  "sketchConstraintsByNode" | "sketchFaceAttachments" | "sketchExternalRefs" | "parallelFaceLinks"
+> {
+  return {
+    sketchConstraintsByNode: {},
+    sketchFaceAttachments: {},
+    sketchExternalRefs: {},
+    parallelFaceLinks: [],
+  };
+}
+
+function parseDocExtrasJson(feature: OrderedFeatureEntry | undefined): Record<string, unknown> {
+  const raw = (feature?.params?.extras as { String?: string } | undefined)?.String;
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Restore lossless associative metadata (full sketch constraints including
+ * LineLineDistance distances, face attachments, external refs, parallel face
+ * links) from the CRDT `doc-extras` feature so it survives restarts/reloads.
+ */
+function hydrateAssociativeMetaFromCrdt(
+  engine: WasmDocumentEngine | null,
+  parts: PartInfo[],
+): Pick<
+  DocumentState,
+  "sketchConstraintsByNode" | "sketchFaceAttachments" | "sketchExternalRefs" | "parallelFaceLinks"
+> {
+  if (!engine || typeof engine.get_ordered_features_json !== "function") {
+    return emptyAssociativeState();
+  }
+  let features: OrderedFeatureEntry[] = [];
+  try {
+    features = JSON.parse(engine.get_ordered_features_json()) as OrderedFeatureEntry[];
+  } catch {
+    return emptyAssociativeState();
+  }
+
+  const docExtrasFeatures = features.filter((f) => f.kind === "doc-extras");
+  let meta: AssociativeMetaV1 | null = null;
+  for (const feat of docExtrasFeatures) {
+    const extrasObj = parseDocExtrasJson(feat);
+    const rawMeta = extrasObj[ASSOCIATIVE_META_KEY];
+    if (rawMeta && typeof rawMeta === "object") {
+      meta = rawMeta as AssociativeMetaV1;
+      break;
+    }
+  }
+  if (!meta) return emptyAssociativeState();
+
+  const partById = new Map<string, PartInfo>(parts.map((p) => [p.id, p]));
+  const sketchConstraintsByNode: Record<number, SketchConstraint[]> = {};
+  const sketchFaceAttachments: Record<number, SketchFaceAttachment> = {};
+  const sketchExternalRefs: Record<number, SketchExternalRef[]> = {};
+
+  for (const [partId, list] of Object.entries(meta.sketchConstraintsByPart ?? {})) {
+    const sk = (partById.get(partId) as { sketchNodeId?: NodeId } | undefined)?.sketchNodeId;
+    if (sk != null && Array.isArray(list)) {
+      sketchConstraintsByNode[Number(sk)] = [...list];
+    }
+  }
+  for (const [partId, att] of Object.entries(meta.sketchFaceAttachmentsByPart ?? {})) {
+    const sk = (partById.get(partId) as { sketchNodeId?: NodeId } | undefined)?.sketchNodeId;
+    if (sk != null && att) {
+      sketchFaceAttachments[Number(sk)] = att;
+    }
+  }
+  for (const [partId, refs] of Object.entries(meta.sketchExternalRefsByPart ?? {})) {
+    const sk = (partById.get(partId) as { sketchNodeId?: NodeId } | undefined)?.sketchNodeId;
+    if (sk != null && Array.isArray(refs) && refs.length > 0) {
+      sketchExternalRefs[Number(sk)] = [...refs];
+    }
+  }
+  const parallelFaceLinks = Array.isArray(meta.parallelFaceLinks)
+    ? meta.parallelFaceLinks.filter((l) => partById.has(l.partIdA) && partById.has(l.partIdB))
+    : [];
+
+  return {
+    sketchConstraintsByNode,
+    sketchFaceAttachments,
+    sketchExternalRefs,
+    parallelFaceLinks,
+  };
+}
+
+/**
+ * Persist associative metadata into a `doc-extras` CRDT feature keyed by
+ * immutable feature/part IDs so CRDT save/load and IndexedDB auto-save restore
+ * constraints, external refs, face attachments, and parallel face links.
+ */
+function syncAssociativeMetaToCrdt(
+  get: () => DocumentState,
+  set: (patch: Partial<DocumentState>) => void,
+): void {
+  const state = get();
+  const engine = state._crdtEngine;
+  if (!engine || typeof engine.get_ordered_features_json !== "function") return;
+
+  const sketchNodeToPartId = new Map<number, string>();
+  for (const p of state.parts) {
+    const sk = (p as { sketchNodeId?: NodeId }).sketchNodeId;
+    if (sk != null) sketchNodeToPartId.set(Number(sk), p.id);
+  }
+
+  const sketchConstraintsByPart: Record<string, SketchConstraint[]> = {};
+  for (const [nodeIdStr, list] of Object.entries(state.sketchConstraintsByNode)) {
+    const partId = sketchNodeToPartId.get(Number(nodeIdStr));
+    if (partId && list.length > 0) sketchConstraintsByPart[partId] = [...list];
+  }
+  const sketchFaceAttachmentsByPart: Record<string, SketchFaceAttachment> = {};
+  for (const [nodeIdStr, att] of Object.entries(state.sketchFaceAttachments)) {
+    const partId = sketchNodeToPartId.get(Number(nodeIdStr));
+    if (partId && att) sketchFaceAttachmentsByPart[partId] = att;
+  }
+  const sketchExternalRefsByPart: Record<string, SketchExternalRef[]> = {};
+  for (const [nodeIdStr, refs] of Object.entries(state.sketchExternalRefs)) {
+    const partId = sketchNodeToPartId.get(Number(nodeIdStr));
+    if (partId && refs.length > 0) sketchExternalRefsByPart[partId] = [...refs];
+  }
+
+  const hasData =
+    Object.keys(sketchConstraintsByPart).length > 0 ||
+    Object.keys(sketchFaceAttachmentsByPart).length > 0 ||
+    Object.keys(sketchExternalRefsByPart).length > 0 ||
+    state.parallelFaceLinks.length > 0;
+
+  let features: OrderedFeatureEntry[] = [];
+  try {
+    features = JSON.parse(engine.get_ordered_features_json()) as OrderedFeatureEntry[];
+  } catch {
+    return;
+  }
+
+  const docExtrasFeatures = features.filter((f) => f.kind === "doc-extras");
+  const target =
+    docExtrasFeatures.find((f) => ASSOCIATIVE_META_KEY in parseDocExtrasJson(f)) ??
+    docExtrasFeatures[0];
+
+  if (!target && !hasData) return;
+
+  const extrasObj = parseDocExtrasJson(target);
+  if (hasData) {
+    const meta: AssociativeMetaV1 = {
+      version: 1,
+      sketchConstraintsByPart,
+      sketchFaceAttachmentsByPart,
+      sketchExternalRefsByPart,
+      parallelFaceLinks: [...state.parallelFaceLinks],
+    };
+    extrasObj[ASSOCIATIVE_META_KEY] = meta;
+  } else {
+    delete extrasObj[ASSOCIATIVE_META_KEY];
+  }
+
+  const nextExtrasJson = JSON.stringify(extrasObj);
+  const prevExtrasJson = (target?.params?.extras as { String?: string } | undefined)?.String;
+  if (target && prevExtrasJson === nextExtrasJson) {
+    set({ isDirty: true });
+    return;
+  }
+
+  if (target) {
+    applyCommand(engine, {
+      type: "set_param",
+      id: target.id,
+      key: "extras",
+      value: crdtStr(nextExtrasJson),
+    });
+  } else {
+    applyCommand(engine, {
+      type: "create_feature",
+      kind: "doc-extras",
+      params: { extras: crdtStr(nextExtrasJson) },
+    });
+  }
+  set({ isDirty: true });
+}
+
 /**
  * Apply a blob-edit tool (PCB board, schematic sheet, design constraints)
  * through the engine's Rust lowering. A refused edit (no board, index out of
@@ -973,6 +1199,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   isParameterDragging: false,
   isTransientEval: false,
   loonSource: null,
+  sketchConstraintsByNode: {},
+  sketchFaceAttachments: {},
+  sketchExternalRefs: {},
+  parallelFaceLinks: [],
 
   // CRDT bridge state
   _crdtEngine: null,
@@ -1043,11 +1273,13 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     const doc: Document = JSON.parse(engine.get_document_json());
     const parts: PartInfo[] = JSON.parse(engine.get_parts_json());
     const patch = applyLegacyResult({ document: doc, parts });
+    const restoredAssociative = hydrateAssociativeMetaFromCrdt(engine, parts);
     set({
       ...patch,
       _crdtEngine: engine,
       _crdtEngineClass: EngineClass,
       isDirty: false,
+      ...restoredAssociative,
     });
   },
 
@@ -1134,6 +1366,15 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   removePart: async (partId) => {
     await get().dispatch({ type: "delete_feature", id: partId });
+    const prevLinks = get().parallelFaceLinks;
+    if (prevLinks.some((l) => l.partIdA === partId || l.partIdB === partId)) {
+      set((s) => ({
+        parallelFaceLinks: s.parallelFaceLinks.filter(
+          (l) => l.partIdA !== partId && l.partIdB !== partId,
+        ),
+      }));
+    }
+    syncAssociativeMetaToCrdt(get, set);
   },
 
   setTranslation: (partId, offset) => {
@@ -1327,11 +1568,20 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     // is already pointing at the healthy new engine so undo/redo checks
     // won't crash into a zeroed wrapper.
     const oldEngine = state._crdtEngine;
+    _sceneSettingsFeatureId = null;
+    _schematicFeatureId = null;
+    _analysisStudiesFeatureId = null;
+    _drawingSettingsFeatureId = null;
+    const restoredAssociative = hydrateAssociativeMetaFromCrdt(
+      newEngine,
+      patch?.parts ?? [],
+    );
     set({
       ...patch,
       _crdtEngine: newEngine,
       isDirty: false,
       loonSource,
+      ...restoredAssociative,
     });
     if (oldEngine) {
       try {
@@ -1948,7 +2198,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     const engine = get()._crdtEngine!;
     if (engine.can_undo()) {
       const result = applyCommand(engine, { type: "undo" });
-      set(applyLegacyResult(result));
+      set({
+        ...applyLegacyResult(result),
+        ...hydrateAssociativeMetaFromCrdt(engine, result.parts),
+      });
     }
   },
 
@@ -1956,7 +2209,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     const engine = get()._crdtEngine!;
     if (engine.can_redo()) {
       const result = applyCommand(engine, { type: "redo" });
-      set(applyLegacyResult(result));
+      set({
+        ...applyLegacyResult(result),
+        ...hydrateAssociativeMetaFromCrdt(engine, result.parts),
+      });
     }
   },
 
@@ -2118,6 +2374,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       isParameterDragging: false,
       isTransientEval: false,
       loonSource: null,
+      sketchConstraintsByNode: {},
+      sketchFaceAttachments: {},
+      sketchExternalRefs: {},
+      parallelFaceLinks: [],
       _crdtEngine: engine,
     });
   },
@@ -2431,9 +2691,18 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   persistSketchConstraints: (partId, session) => {
     const state = get();
-    const part = state.partIndex.get(partId) as { sketchNodeId?: NodeId } | undefined;
+    const part = (state.partIndex.get(partId) ??
+      state.parts.find((p) => p.id === partId)) as { sketchNodeId?: NodeId } | undefined;
     const sketchNode = part?.sketchNodeId;
     if (sketchNode == null) return;
+    set((s) => ({
+      sketchConstraintsByNode: {
+        ...s.sketchConstraintsByNode,
+        [Number(sketchNode)]: [...session],
+      },
+      isDirty: true,
+    }));
+    syncAssociativeMetaToCrdt(get, set);
     const next = mergeSketchConstraints(
       state.document.constraints ?? [],
       sketchNode,
@@ -2441,6 +2710,109 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     );
     if (next.length === 0 && (state.document.constraints ?? []).length === 0) return;
     applyEdit(get, set, "set_design_constraints", { constraints: next });
+  },
+
+  getSketchConstraintsForPart: (partId) => {
+    const state = get();
+    const part = (state.partIndex.get(partId) ??
+      state.parts.find((p) => p.id === partId)) as { sketchNodeId?: NodeId } | undefined;
+    const sketchNode = part?.sketchNodeId;
+    if (sketchNode == null) return [];
+    const cached = state.sketchConstraintsByNode[Number(sketchNode)];
+    if (cached) return [...cached];
+    const skNode = state.document.nodes[String(sketchNode)];
+    if (!skNode || skNode.op.type !== "Sketch2D") return [];
+    return designConstraintsToSketch(
+      state.document.constraints ?? [],
+      sketchNode,
+      skNode.op.segments,
+    );
+  },
+
+  setSketchFaceAttachment: (partId, attachment) => {
+    const state = get();
+    const part = (state.partIndex.get(partId) ??
+      state.parts.find((p) => p.id === partId)) as { sketchNodeId?: NodeId } | undefined;
+    const sketchNode = part?.sketchNodeId;
+    if (sketchNode == null) return;
+    set((s) => {
+      const next = { ...s.sketchFaceAttachments };
+      if (attachment) next[Number(sketchNode)] = attachment;
+      else delete next[Number(sketchNode)];
+      return { sketchFaceAttachments: next, isDirty: true };
+    });
+    syncAssociativeMetaToCrdt(get, set);
+  },
+
+  getSketchFaceAttachmentForPart: (partId) => {
+    const state = get();
+    const part = (state.partIndex.get(partId) ??
+      state.parts.find((p) => p.id === partId)) as { sketchNodeId?: NodeId } | undefined;
+    const sketchNode = part?.sketchNodeId;
+    if (sketchNode == null) return null;
+    return state.sketchFaceAttachments[Number(sketchNode)] ?? null;
+  },
+
+  setSketchExternalRefs: (partId, refs) => {
+    const state = get();
+    const part = (state.partIndex.get(partId) ??
+      state.parts.find((p) => p.id === partId)) as { sketchNodeId?: NodeId } | undefined;
+    const sketchNode = part?.sketchNodeId;
+    if (sketchNode == null) return;
+    set((s) => {
+      const next = { ...s.sketchExternalRefs };
+      if (refs.length > 0) next[Number(sketchNode)] = [...refs];
+      else delete next[Number(sketchNode)];
+      return { sketchExternalRefs: next, isDirty: true };
+    });
+    syncAssociativeMetaToCrdt(get, set);
+  },
+
+  getSketchExternalRefsForPart: (partId) => {
+    const state = get();
+    const part = (state.partIndex.get(partId) ??
+      state.parts.find((p) => p.id === partId)) as { sketchNodeId?: NodeId } | undefined;
+    const sketchNode = part?.sketchNodeId;
+    if (sketchNode == null) return [];
+    return state.sketchExternalRefs[Number(sketchNode)] ?? [];
+  },
+
+  addParallelFaceLink: (link) => {
+    const id = `pf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const full: ParallelFaceLink = { id, ...link };
+    set((s) => ({
+      parallelFaceLinks: [
+        ...s.parallelFaceLinks.filter(
+          (l) =>
+            !(
+              (l.partIdA === link.partIdA && l.partIdB === link.partIdB) ||
+              (l.partIdA === link.partIdB && l.partIdB === link.partIdA)
+            ),
+        ),
+        full,
+      ],
+      isDirty: true,
+    }));
+    syncAssociativeMetaToCrdt(get, set);
+    return full;
+  },
+
+  updateParallelFaceLinkDistance: (id, distance) => {
+    set((s) => ({
+      parallelFaceLinks: s.parallelFaceLinks.map((l) =>
+        l.id === id ? { ...l, distance } : l,
+      ),
+      isDirty: true,
+    }));
+    syncAssociativeMetaToCrdt(get, set);
+  },
+
+  removeParallelFaceLink: (id) => {
+    set((s) => ({
+      parallelFaceLinks: s.parallelFaceLinks.filter((l) => l.id !== id),
+      isDirty: true,
+    }));
+    syncAssociativeMetaToCrdt(get, set);
   },
 
   addDesignConstraint: (constraint) => {

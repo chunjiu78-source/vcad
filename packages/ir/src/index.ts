@@ -262,19 +262,139 @@ export interface AngleConstraint {
   angleDeg: number;
 }
 
+/** Point on line constraint - point lies on the infinite carrier line. */
+export interface PointOnLineConstraint {
+  type: "PointOnLine";
+  point: EntityRef;
+  line: number;
+}
+
+/** Tangent constraint - line is tangent to an arc/circle. */
+export interface TangentConstraint {
+  type: "Tangent";
+  line: number;
+  curve: number;
+  atPoint?: EntityRef;
+}
+
+/** Equal radius constraint - two arcs/circles have the same radius. */
+export interface EqualRadiusConstraint {
+  type: "EqualRadius";
+  circleA: number;
+  circleB: number;
+}
+
+/** Concentric constraint - two arcs/circles share the same center. */
+export interface ConcentricConstraint {
+  type: "Concentric";
+  circleA: number;
+  circleB: number;
+}
+
+/** Offset coincident constraint - pointB = pointA + (dx, dy). */
+export interface OffsetCoincidentConstraint {
+  type: "OffsetCoincident";
+  pointA: EntityRef;
+  pointB: EntityRef;
+  dx: number;
+  dy: number;
+}
+
+/** Point on circle constraint - point lies on an arc/circle. */
+export interface PointOnCircleConstraint {
+  type: "PointOnCircle";
+  point: EntityRef;
+  circle: number;
+}
+
+/** Line through center constraint - infinite line passes through circle center. */
+export interface LineThroughCenterConstraint {
+  type: "LineThroughCenter";
+  line: number;
+  circle: number;
+}
+
+/** Midpoint constraint - point lies at the midpoint of a line. */
+export interface MidpointConstraint {
+  type: "Midpoint";
+  point: EntityRef;
+  line: number;
+}
+
+/** Symmetric constraint - two points are symmetric across an axis line. */
+export interface SymmetricConstraint {
+  type: "Symmetric";
+  pointA: EntityRef;
+  pointB: EntityRef;
+  axis: number;
+}
+
+/** Point-line distance constraint - perpendicular distance from point to line. */
+export interface PointLineDistanceConstraint {
+  type: "PointLineDistance";
+  point: EntityRef;
+  line: number;
+  distance: number;
+}
+
+/** Line-to-line distance constraint - enforces parallel lines separated by a distance. */
+export interface LineLineDistanceConstraint {
+  type: "LineLineDistance";
+  lineA: number;
+  lineB: number;
+  distance: number;
+}
+
+/** Horizontal distance constraint - X coordinate of point (or ΔX between 2 points). */
+export interface HorizontalDistanceConstraint {
+  type: "HorizontalDistance";
+  point: EntityRef;
+  pointB?: EntityRef;
+  x: number;
+}
+
+/** Vertical distance constraint - Y coordinate of point (or ΔY between 2 points). */
+export interface VerticalDistanceConstraint {
+  type: "VerticalDistance";
+  point: EntityRef;
+  pointB?: EntityRef;
+  y: number;
+}
+
+/** Diameter constraint - circle/arc diameter equals a value. */
+export interface DiameterConstraint {
+  type: "Diameter";
+  circle: number;
+  diameter: number;
+}
+
 /** A constraint on sketch entities. */
 export type SketchConstraint =
   | CoincidentConstraint
-  | HorizontalConstraint
-  | VerticalConstraint
+  | PointOnLineConstraint
   | ParallelConstraint
   | PerpendicularConstraint
-  | FixedConstraint
-  | DistanceConstraint
-  | LengthConstraint
+  | HorizontalConstraint
+  | VerticalConstraint
+  | TangentConstraint
   | EqualLengthConstraint
+  | EqualRadiusConstraint
+  | ConcentricConstraint
+  | FixedConstraint
+  | OffsetCoincidentConstraint
+  | PointOnCircleConstraint
+  | LineThroughCenterConstraint
+  | MidpointConstraint
+  | SymmetricConstraint
+  | DistanceConstraint
+  | PointLineDistanceConstraint
+  | LineLineDistanceConstraint
+  | AngleConstraint
   | RadiusConstraint
-  | AngleConstraint;
+  | LengthConstraint
+  | HorizontalDistanceConstraint
+  | VerticalDistanceConstraint
+  | DiameterConstraint;
 
 // --- New CsgOp variant aliases (Torus/Wedge/Prism/Mirror) ---
 export type TorusOp = Extract<CsgOp, { type: "Torus" }>;
