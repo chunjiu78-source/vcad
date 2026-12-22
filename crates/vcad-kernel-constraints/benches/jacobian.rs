@@ -169,7 +169,6 @@ fn bench_jacobian_computation(c: &mut Criterion) {
         let params = &sketch.parameters;
         let constraints = &sketch.constraints;
         let entities = &sketch.entities;
-        let num_params = params.len();
 
         // Finite-difference Jacobian
         group.bench_with_input(BenchmarkId::new("fd", name), &(), |bencher, _| {
@@ -183,7 +182,7 @@ fn bench_jacobian_computation(c: &mut Criterion) {
         });
 
         // Symbolic Jacobian (pre-built, evaluation only)
-        let system = CompiledSystem::build(constraints, entities, num_params);
+        let system = CompiledSystem::build(constraints, entities, params);
         group.bench_with_input(
             BenchmarkId::new("symbolic_dense", name),
             &(),
@@ -217,14 +216,14 @@ fn bench_build_time(c: &mut Criterion) {
     for (name, sketch) in &sketches {
         let constraints = &sketch.constraints;
         let entities = &sketch.entities;
-        let num_params = sketch.parameters.len();
+        let params = &sketch.parameters;
 
         group.bench_with_input(BenchmarkId::new("build", name), &(), |bencher, _| {
             bencher.iter(|| {
                 CompiledSystem::build(
                     black_box(constraints),
                     black_box(entities),
-                    black_box(num_params),
+                    black_box(params),
                 )
             })
         });
@@ -250,8 +249,7 @@ fn bench_evaluation(c: &mut Criterion) {
         let params = &sketch.parameters;
         let constraints = &sketch.constraints;
         let entities = &sketch.entities;
-        let num_params = params.len();
-        let system = CompiledSystem::build(constraints, entities, num_params);
+        let system = CompiledSystem::build(constraints, entities, params);
 
         // Residual evaluation — FD reference
         group.bench_with_input(BenchmarkId::new("residuals_fd", name), &(), |bencher, _| {
@@ -351,7 +349,7 @@ fn bench_sparsity_report(c: &mut Criterion) {
     for (name, sketch) in &sketches {
         let constraints = &sketch.constraints;
         let entities = &sketch.entities;
-        let num_params = sketch.parameters.len();
+        let params = &sketch.parameters;
 
         // We use a benchmark that runs once just to capture the numbers;
         // the real value is in the printed output.
@@ -360,14 +358,14 @@ fn bench_sparsity_report(c: &mut Criterion) {
             &(),
             |bencher, _| {
                 bencher.iter(|| {
-                    let sys = CompiledSystem::build(constraints, entities, num_params);
+                    let sys = CompiledSystem::build(constraints, entities, params);
                     black_box((sys.sparsity_ratio(), sys.num_nonzero, sys.dense_size))
                 })
             },
         );
 
         // Print once for the report
-        let sys = CompiledSystem::build(constraints, entities, num_params);
+        let sys = CompiledSystem::build(constraints, entities, params);
         eprintln!(
             "[sparsity] {}: nonzero={}/{} ratio={:.2}% (params={}, residuals={})",
             name,

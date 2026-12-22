@@ -2,7 +2,7 @@
 //!
 //! This is the main user-facing API for building constrained 2D sketches.
 
-use crate::constraint::{Constraint, EntityRef};
+use crate::constraint::{AngleVertex, Constraint, EntityRef};
 use crate::entity::{EntityId, SketchArc, SketchCircle, SketchEntity, SketchLine, SketchPoint};
 use crate::solver::{solve, SolveResult, SolverConfig};
 use slotmap::SlotMap;
@@ -218,6 +218,26 @@ impl Sketch2D {
             line_a,
             line_b,
             angle_rad: angle_deg.to_radians(),
+            vertex_a: None,
+            vertex_b: None,
+        });
+    }
+
+    /// Constrain the interior angle at the shared vertex of two lines.
+    pub fn constrain_angle_at_vertex(
+        &mut self,
+        line_a: EntityId,
+        line_b: EntityId,
+        angle_deg: f64,
+        vertex_a: AngleVertex,
+        vertex_b: AngleVertex,
+    ) {
+        self.add_constraint(Constraint::Angle {
+            line_a,
+            line_b,
+            angle_rad: angle_deg.to_radians(),
+            vertex_a: Some(vertex_a),
+            vertex_b: Some(vertex_b),
         });
     }
 

@@ -106,6 +106,7 @@ members = [
     "crates/vcad-torture",
     "mecheval/graders",
 ]
+exclude = ["crates/vcad-constraints-wasm"]
 
 default-members = [
     "crates/vcad-ir",

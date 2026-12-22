@@ -148,15 +148,14 @@ mod tests {
         let constraints = vec![Constraint::Horizontal { line }];
         let j = compute_jacobian(&constraints, &params, &entities);
 
-        // Horizontal constraint: error = end.y - start.y = params[3] - params[1]
-        // ∂/∂params[0] = 0
-        // ∂/∂params[1] = -1
-        // ∂/∂params[2] = 0
-        // ∂/∂params[3] = 1
-        assert!((j[(0, 0)] - 0.0).abs() < 1e-6);
-        assert!((j[(0, 1)] - (-1.0)).abs() < 1e-6);
-        assert!((j[(0, 2)] - 0.0).abs() < 1e-6);
-        assert!((j[(0, 3)] - 1.0).abs() < 1e-6);
+        // Horizontal: residual = atan2(dy, dx), dx = ex - sx, dy = ey - sy.
+        // At dx=10, dy=5 (L^2=125):
+        // ∂/∂sx = dy/L^2 = 0.04,  ∂/∂sy = -dx/L^2 = -0.08
+        // ∂/∂ex = -dy/L^2 = -0.04, ∂/∂ey = dx/L^2 = 0.08
+        assert!((j[(0, 0)] - 0.04).abs() < 1e-6);
+        assert!((j[(0, 1)] - (-0.08)).abs() < 1e-6);
+        assert!((j[(0, 2)] - (-0.04)).abs() < 1e-6);
+        assert!((j[(0, 3)] - 0.08).abs() < 1e-6);
     }
 
     #[test]

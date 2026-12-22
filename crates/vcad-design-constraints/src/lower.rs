@@ -516,6 +516,8 @@ fn lower_constraint(
                 line_a: la,
                 line_b: lb,
                 angle_rad: deg.to_radians(),
+                vertex_a: None,
+                vertex_b: None,
             });
         }
     }

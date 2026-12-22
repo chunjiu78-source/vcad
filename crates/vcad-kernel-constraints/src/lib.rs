@@ -99,7 +99,7 @@ mod sketch;
 mod solver;
 pub mod symbolic;
 
-pub use constraint::{Constraint, EntityRef};
+pub use constraint::{AngleVertex, Constraint, EntityRef};
 pub use entity::{EntityId, SketchArc, SketchCircle, SketchEntity, SketchLine, SketchPoint};
 pub use export::ExportError;
 pub use session::{

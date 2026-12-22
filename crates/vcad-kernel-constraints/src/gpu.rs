@@ -68,7 +68,7 @@ pub fn build_wgsl_constraint_system(
     }
 
     // Trace the constraint system symbolically
-    let (mut graph, residual_exprs) = trace(|| build_residual_exprs(constraints, entities));
+    let (mut graph, residual_exprs) = trace(|| build_residual_exprs(constraints, entities, &[]));
 
     // Differentiate each residual w.r.t. each parameter
     let mut jac_exprs = Vec::with_capacity(num_residuals * num_params);
@@ -126,7 +126,7 @@ pub fn build_wgsl_combined_system(
     }
 
     // Trace the constraint system symbolically
-    let (mut graph, residual_exprs) = trace(|| build_residual_exprs(constraints, entities));
+    let (mut graph, residual_exprs) = trace(|| build_residual_exprs(constraints, entities, &[]));
 
     // Differentiate each residual w.r.t. each parameter
     let mut jac_exprs = Vec::with_capacity(num_residuals * num_params);
@@ -717,7 +717,7 @@ mod tests {
         // by checking that the expression graph produces consistent output counts.
         let (constraints, entities, num_params) = setup_mixed();
 
-        let cpu_system = CompiledSystem::build(&constraints, &entities, num_params);
+        let cpu_system = CompiledSystem::build(&constraints, &entities, &vec![0.0; num_params]);
         let gpu_kernel = build_wgsl_constraint_system(&constraints, &entities, num_params);
 
         assert_eq!(cpu_system.num_residuals, gpu_kernel.num_residuals);
@@ -807,14 +807,16 @@ mod tests {
             line_a: line1,
             line_b: line2,
             angle_rad: std::f64::consts::FRAC_PI_2,
+            vertex_a: None,
+            vertex_b: None,
         }];
 
         let kernel = build_wgsl_constraint_system(&constraints, &entities, 8);
 
-        // Angle constraint uses atan2
+        // Angle constraint uses the branch-free cosine residual
         assert!(
-            kernel.residual_shader.contains("atan2("),
-            "Angle constraint should generate atan2 call"
+            kernel.residual_shader.contains("sqrt("),
+            "Angle constraint shader should normalize line directions with sqrt"
         );
     }
 
@@ -867,7 +869,7 @@ mod tests {
         let gpu_residuals = solver.evaluate_residuals(&params_f32, 1).unwrap();
 
         // CPU evaluation
-        let cpu_system = CompiledSystem::build(&constraints, &entities, num_params);
+        let cpu_system = CompiledSystem::build(&constraints, &entities, &params_f64);
         let cpu_residuals = cpu_system.eval_residuals(&params_f64);
 
         assert_eq!(gpu_residuals.len(), cpu_residuals.len());
@@ -891,12 +893,13 @@ mod tests {
         let (_, gpu_jacobian) = solver.evaluate_batch(&params_f32, 1).unwrap();
 
         // CPU Jacobian (dense)
-        let cpu_system = CompiledSystem::build(&constraints, &entities, num_params);
+        let cpu_system = CompiledSystem::build(&constraints, &entities, &params_f64);
         let cpu_jac = cpu_system.eval_jacobian(&params_f64);
 
-        // Horizontal: d(ey - sy)/d[sx, sy, ex, ey] = [0, -1, 0, 1]
+        // Horizontal: residual = atan2(dy, dx); at dx=10, dy=5 (L^2=125)
+        // d/d[sx, sy, ex, ey] = [0.04, -0.08, -0.04, 0.08]
         assert_eq!(gpu_jacobian.len(), 4);
-        let expected = [0.0f32, -1.0, 0.0, 1.0];
+        let expected = [0.04f32, -0.08, -0.04, 0.08];
         for (i, (gpu, exp)) in gpu_jacobian.iter().zip(expected.iter()).enumerate() {
             assert!(
                 (gpu - exp).abs() < 1e-4,
@@ -914,17 +917,23 @@ mod tests {
 
         // Batch of 3 parameter sets
         let params_f32: Vec<f32> = vec![
-            0.0, 0.0, 10.0, 5.0, // set 0: residual = 5 - 0 = 5
-            1.0, 2.0, 8.0, 2.0, // set 1: residual = 2 - 2 = 0
-            0.0, 3.0, 5.0, 7.0, // set 2: residual = 7 - 3 = 4
+            0.0, 0.0, 10.0, 5.0, // set 0: residual = atan2(5, 10)
+            1.0, 2.0, 8.0, 2.0, // set 1: dy = 0, residual = 0
+            0.0, 3.0, 5.0, 7.0, // set 2: residual = atan2(4, 5)
         ];
 
         let residuals = solver.evaluate_residuals(&params_f32, 3).unwrap();
 
         assert_eq!(residuals.len(), 3);
-        assert!((residuals[0] - 5.0).abs() < 1e-4, "Batch[0] residual");
+        assert!(
+            (residuals[0] as f64 - 5.0f64.atan2(10.0)).abs() < 1e-4,
+            "Batch[0] residual"
+        );
         assert!((residuals[1] - 0.0).abs() < 1e-4, "Batch[1] residual");
-        assert!((residuals[2] - 4.0).abs() < 1e-4, "Batch[2] residual");
+        assert!(
+            (residuals[2] as f64 - 4.0f64.atan2(5.0)).abs() < 1e-4,
+            "Batch[2] residual"
+        );
     }
 
     #[test]
@@ -938,7 +947,7 @@ mod tests {
 
         let (gpu_residuals, gpu_jacobian) = solver.evaluate_batch(&params_f32, 1).unwrap();
 
-        let cpu_system = CompiledSystem::build(&constraints, &entities, num_params);
+        let cpu_system = CompiledSystem::build(&constraints, &entities, &params_f64);
         let cpu_residuals = cpu_system.eval_residuals(&params_f64);
         let cpu_jac = cpu_system.eval_jacobian(&params_f64);
 

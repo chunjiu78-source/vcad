@@ -80,3 +80,6 @@ examples/fields/**/tc/*.tc
 
 # launch page kernel copy (packages/app/scripts/copy-launch-kernel.mjs)
 packages/app/public/launch/kernel/
+
+# Rust build cache for the standalone constraints WASM crate
+crates/vcad-constraints-wasm/target/

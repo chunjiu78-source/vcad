@@ -45,7 +45,7 @@ pub fn solve(
     }
 
     if params.is_empty() {
-        let system = CompiledSystem::build(constraints, entities, 0);
+        let system = CompiledSystem::build(constraints, entities, &[]);
         return SolveResult {
             parameters: vec![],
             residual_norm: system.residual_norm_squared(params).sqrt(),
@@ -57,7 +57,7 @@ pub fn solve(
 
     // Build the symbolic system once (depends only on constraint topology),
     // then hand it to the generic Levenberg-Marquardt driver.
-    let system = CompiledSystem::build(constraints, entities, params.len());
+    let system = CompiledSystem::build(constraints, entities, params);
     levenberg_marquardt(&system, params, config)
 }
 

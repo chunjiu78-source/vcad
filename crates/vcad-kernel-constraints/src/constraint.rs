@@ -26,6 +26,15 @@ pub enum EntityRef {
     ArcEnd(EntityId),
 }
 
+/// Endpoint of a line used as the shared vertex of an [`Constraint::Angle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AngleVertex {
+    /// The line's start point is the shared vertex.
+    Start,
+    /// The line's end point is the shared vertex.
+    End,
+}
+
 /// A constraint on sketch entities.
 ///
 /// Constraints are expressed as error functions that should equal zero when
@@ -93,7 +102,9 @@ pub enum Constraint {
 
     /// A line is tangent to an arc or circle at a point.
     ///
-    /// Error: dot product of line direction and radius vector at the tangent point
+    /// Error: signed distance from circle center to line minus ±distance from
+    /// center to `at_point` (uses the tangent point rather than the radius
+    /// parameter so tangency never resizes the circle)
     Tangent {
         /// Line entity.
         line: EntityId,
@@ -229,9 +240,15 @@ pub enum Constraint {
         distance: f64,
     },
 
-    /// Angle between two lines.
+    /// Unsigned angle between two lines, in `[0, π]`.
     ///
-    /// Error: `actual_angle - angle_rad`
+    /// Error: `cos(actual_angle) - cos(angle_rad)`, where
+    /// `cos(actual_angle) = dot(d1, d2) / (|d1| * |d2|)`.
+    ///
+    /// By default `d1`/`d2` are the line directions `start -> end`. When both
+    /// `vertex_a` and `vertex_b` are `Some`, the angle is measured at the shared
+    /// vertex between the rays leaving that vertex (interior angle): a line
+    /// whose vertex is its `End` contributes `start - end` instead of `end - start`.
     Angle {
         /// First line entity.
         line_a: EntityId,
@@ -239,6 +256,10 @@ pub enum Constraint {
         line_b: EntityId,
         /// Target angle in radians.
         angle_rad: f64,
+        /// Optional shared-vertex endpoint on `line_a`; paired with `vertex_b`.
+        vertex_a: Option<AngleVertex>,
+        /// Optional shared-vertex endpoint on `line_b`; paired with `vertex_a`.
+        vertex_b: Option<AngleVertex>,
     },
 
     /// Radius of a circle equals a value.

@@ -15,8 +15,9 @@
 //! N points and M constraints, this typically reduces compiled expressions
 //! from M*2N to roughly M*6 — a significant speedup for large sketches.
 
-use crate::constraint::{Constraint, EntityRef};
+use crate::constraint::{AngleVertex, Constraint, EntityRef};
 use crate::entity::{EntityId, SketchEntity};
+use crate::residual::{get_circle_center, get_line_coords};
 use slotmap::SlotMap;
 use tang::Scalar;
 use tang_expr::{trace, ExprId};
@@ -66,8 +67,9 @@ impl CompiledSystem {
     pub fn build(
         constraints: &[Constraint],
         entities: &SlotMap<EntityId, SketchEntity>,
-        num_params: usize,
+        params: &[f64],
     ) -> Self {
+        let num_params = params.len();
         let num_residuals: usize = constraints.iter().map(|c| c.num_residuals()).sum();
         let dense_size = num_residuals * num_params;
 
@@ -83,7 +85,7 @@ impl CompiledSystem {
             };
         }
 
-        let (mut graph, residual_exprs) = trace(|| build_residual_exprs(constraints, entities));
+        let (mut graph, residual_exprs) = trace(|| build_residual_exprs(constraints, entities, params));
 
         // Use sparsity analysis to find which Jacobian entries are non-zero.
         // Each bitmask has bit j set if residual[i] depends on Var(j).
@@ -261,6 +263,16 @@ impl crate::solver::LeastSquares for CompiledSystem {
     }
 }
 
+/// Wrap an angle expression into `(-π/2, π/2]` (branchless select), matching
+/// `residual::wrap_half_pi`.
+fn sym_wrap_half_pi(angle: ExprId) -> ExprId {
+    let zero = ExprId::from_f64(0.0);
+    let half_pi = ExprId::from_f64(std::f64::consts::FRAC_PI_2);
+    let pi = ExprId::from_f64(std::f64::consts::PI);
+    let upper = ExprId::select(angle - half_pi, angle - pi, angle);
+    ExprId::select(zero - angle - half_pi, angle + pi, upper)
+}
+
 /// Build symbolic residual expressions for all constraints.
 ///
 /// Each parameter maps to `ExprId::var(param_index)`. Entity lookups
@@ -268,6 +280,7 @@ impl crate::solver::LeastSquares for CompiledSystem {
 pub(crate) fn build_residual_exprs(
     constraints: &[Constraint],
     entities: &SlotMap<EntityId, SketchEntity>,
+    params: &[f64],
 ) -> Vec<ExprId> {
     let mut residuals = Vec::new();
 
@@ -318,13 +331,17 @@ pub(crate) fn build_residual_exprs(
             }
 
             Constraint::Horizontal { line } => {
-                let (_sx, sy, _ex, ey) = sym_line(*line, entities);
-                residuals.push(ey - sy);
+                let (sx, sy, ex, ey) = sym_line(*line, entities);
+                let dx = ex - sx;
+                let dy = ey - sy;
+                residuals.push(sym_wrap_half_pi(dy.atan2(dx)));
             }
 
             Constraint::Vertical { line } => {
-                let (sx, _sy, ex, _ey) = sym_line(*line, entities);
-                residuals.push(ex - sx);
+                let (sx, sy, ex, ey) = sym_line(*line, entities);
+                let dx = ex - sx;
+                let dy = ey - sy;
+                residuals.push(sym_wrap_half_pi(dx.atan2(dy)));
             }
 
             Constraint::Tangent {
@@ -335,14 +352,20 @@ pub(crate) fn build_residual_exprs(
                 let (sx, sy, ex, ey) = sym_line(*line, entities);
                 let (cx, cy) = sym_circle_center(*curve, entities);
                 let (px, py) = sym_point(*at_point, entities);
-                let ldx = ex - sx;
-                let ldy = ey - sy;
+                let dx = ex - sx;
+                let dy = ey - sy;
+                // Tiny epsilon guards the sqrt/division against a zero-length line.
+                let eps = ExprId::from_f64(1e-30);
+                let line_len = (dx * dx + dy * dy + eps).sqrt();
+                let signed_dist = ((cx - sx) * dy - (cy - sy) * dx) / line_len;
+                // Use the tangent point's distance to the center instead of the
+                // radius parameter so Tangent never drives circle resizing.
                 let rdx = px - cx;
                 let rdy = py - cy;
-                let line_len = (ldx * ldx + ldy * ldy).sqrt();
-                let rad_len = (rdx * rdx + rdy * rdy).sqrt();
-                let dot = (ldx * rdx + ldy * rdy) / (line_len * rad_len);
-                residuals.push(dot);
+                let ray_len = (rdx * rdx + rdy * rdy + eps).sqrt();
+                let side = tangent_side_sign(*line, *curve, params, entities);
+                let target = ray_len * ExprId::from_f64(side);
+                residuals.push(signed_dist - target);
             }
 
             Constraint::EqualLength { line_a, line_b } => {
@@ -478,22 +501,28 @@ pub(crate) fn build_residual_exprs(
                 line_a,
                 line_b,
                 angle_rad,
+                vertex_a,
+                vertex_b,
             } => {
                 let (s1x, s1y, e1x, e1y) = sym_line(*line_a, entities);
                 let (s2x, s2y, e2x, e2y) = sym_line(*line_b, entities);
-                let d1x = e1x - s1x;
-                let d1y = e1y - s1y;
-                let d2x = e2x - s2x;
-                let d2y = e2y - s2y;
+                // Shared-vertex rays match residual.rs: End contributes start - end.
+                let (d1x, d1y) = if matches!(vertex_a, Some(AngleVertex::End)) {
+                    (s1x - e1x, s1y - e1y)
+                } else {
+                    (e1x - s1x, e1y - s1y)
+                };
+                let (d2x, d2y) = if matches!(vertex_b, Some(AngleVertex::End)) {
+                    (s2x - e2x, s2y - e2y)
+                } else {
+                    (e2x - s2x, e2y - s2y)
+                };
                 let len1 = (d1x * d1x + d1y * d1y).sqrt();
                 let len2 = (d2x * d2x + d2y * d2y).sqrt();
+                // Unsigned angle in [0, π]: cosine residual matches residual.rs
                 let cos_a = (d1x * d2x + d1y * d2y) / (len1 * len2);
-                let sin_a = (d1x * d2y - d1y * d2x) / (len1 * len2);
-                let actual_angle = sin_a.atan2(cos_a);
-                let target = ExprId::from_f64(*angle_rad);
-                // Simple difference (no modular wrapping in symbolic form —
-                // the solver handles small perturbations where wrapping isn't needed)
-                residuals.push(actual_angle - target);
+                let target = ExprId::from_f64(angle_rad.cos());
+                residuals.push(cos_a - target);
             }
 
             Constraint::Radius { circle, radius } => {
@@ -614,6 +643,30 @@ fn sym_radius(id: EntityId, entities: &SlotMap<EntityId, SketchEntity>) -> ExprI
     }
 }
 
+/// Side sign for the Tangent residual, fixed from the initial parameters so
+/// the solver keeps the center on the side it started from (and avoids the
+/// sign ambiguity when the line passes exactly through the center).
+fn tangent_side_sign(
+    line: EntityId,
+    curve: EntityId,
+    params: &[f64],
+    entities: &SlotMap<EntityId, SketchEntity>,
+) -> f64 {
+    if params.is_empty() {
+        return 1.0;
+    }
+    let (sx, sy, ex, ey) = get_line_coords(line, params, entities);
+    let (cx, cy) = get_circle_center(curve, params, entities);
+    let dx = ex - sx;
+    let dy = ey - sy;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-15 {
+        return 1.0;
+    }
+    let signed_dist = ((cx - sx) * dy - (cy - sy) * dx) / len;
+    if signed_dist >= 0.0 { 1.0 } else { -1.0 }
+}
+
 /// Compute Jacobian using the symbolic/compiled system.
 ///
 /// Drop-in replacement for `compute_jacobian` in `jacobian.rs`.
@@ -622,7 +675,7 @@ pub fn compute_jacobian_symbolic(
     params: &[f64],
     entities: &SlotMap<EntityId, SketchEntity>,
 ) -> DMat<f64> {
-    let system = CompiledSystem::build(constraints, entities, params.len());
+    let system = CompiledSystem::build(constraints, entities, params);
     system.eval_jacobian(params)
 }
 
@@ -756,6 +809,273 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_vs_fd_angle() {
+        let mut entities = SlotMap::with_key();
+        let p1 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 0,
+            param_y: 1,
+        }));
+        let p2 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 2,
+            param_y: 3,
+        }));
+        let p3 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 4,
+            param_y: 5,
+        }));
+        let p4 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 6,
+            param_y: 7,
+        }));
+        let line1 = entities.insert(SketchEntity::Line(SketchLine { start: p1, end: p2 }));
+        let line2 = entities.insert(SketchEntity::Line(SketchLine { start: p3, end: p4 }));
+
+        let theta = 60.0_f64.to_radians();
+        let params = vec![
+            0.0,
+            0.0,
+            10.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0 + 8.0 * theta.cos(),
+            1.0 + 8.0 * theta.sin(),
+        ];
+        let constraints = vec![Constraint::Angle {
+            line_a: line1,
+            line_b: line2,
+            angle_rad: 40.0_f64.to_radians(),
+            vertex_a: None,
+            vertex_b: None,
+        }];
+
+        let j_fd = compute_jacobian(&constraints, &params, &entities);
+        let j_sym = compute_jacobian_symbolic(&constraints, &params, &entities);
+
+        assert_jacobians_match(&j_fd, &j_sym, 1e-5);
+    }
+
+    #[test]
+    fn symbolic_vs_fd_angle_at_shared_vertex() {
+        let mut entities = SlotMap::with_key();
+        let p1 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 0,
+            param_y: 1,
+        }));
+        let p2 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 2,
+            param_y: 3,
+        }));
+        let p3 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 4,
+            param_y: 5,
+        }));
+        let p4 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 6,
+            param_y: 7,
+        }));
+        let line1 = entities.insert(SketchEntity::Line(SketchLine { start: p1, end: p2 }));
+        let line2 = entities.insert(SketchEntity::Line(SketchLine { start: p3, end: p4 }));
+
+        // line1 (0,0)->(10,0) vertex at Start; line2 starts at (4,7) and ends at
+        // (0.5, 0.5) vertex at End (near the shared vertex but not exact).
+        let params = vec![0.0, 0.0, 10.0, 0.0, 4.0, 7.0, 0.5, 0.5];
+        let constraints = vec![Constraint::Angle {
+            line_a: line1,
+            line_b: line2,
+            angle_rad: 100.0_f64.to_radians(),
+            vertex_a: Some(AngleVertex::Start),
+            vertex_b: Some(AngleVertex::End),
+        }];
+
+        let j_fd = compute_jacobian(&constraints, &params, &entities);
+        let j_sym = compute_jacobian_symbolic(&constraints, &params, &entities);
+
+        assert_jacobians_match(&j_fd, &j_sym, 1e-5);
+    }
+
+    #[test]
+    fn angle_solver_at_shared_vertex_resolves_triangle_interior() {
+        use crate::sketch::Sketch2D;
+
+        // Triangle vertex at origin: line_a leaves along +x, line_b is drawn
+        // from an outer point back to the vertex (vertex at End).
+        let make_sketch = |start_b: (f64, f64)| {
+            let mut sketch = Sketch2D::new();
+            let a0 = sketch.add_point(0.0, 0.0);
+            let a1 = sketch.add_point(10.0, 0.0);
+            let b0 = sketch.add_point(start_b.0, start_b.1);
+            let b1 = sketch.add_point(0.0, 0.0);
+            let line_a = sketch.add_line(a0, a1);
+            let line_b = sketch.add_line(b0, b1);
+
+            sketch.constrain_fixed(EntityRef::Point(a0), 0.0, 0.0);
+            sketch.constrain_fixed(EntityRef::Point(a1), 10.0, 0.0);
+            sketch.constrain_fixed(EntityRef::Point(b1), 0.0, 0.0);
+            sketch.constrain_length(line_b, 10.0);
+            sketch.constrain_angle_at_vertex(
+                line_a,
+                line_b,
+                120.0,
+                AngleVertex::Start,
+                AngleVertex::End,
+            );
+            (sketch, b0)
+        };
+
+        for start_b in [(2.0, 3.0), (8.0, 1.0), (-4.0, 6.0)] {
+            let (mut sketch, b0) = make_sketch(start_b);
+            let result = sketch.solve_default();
+            assert!(
+                result.converged,
+                "interior 120° should converge from {start_b:?}"
+            );
+            let (bx, by) = sketch.get_point(b0).unwrap();
+            let len = (bx * bx + by * by).sqrt();
+            assert!((len - 10.0).abs() < 1e-5, "len={len}");
+            // Ray from vertex (b1) to b0 is (bx, by); interior angle to +x is 120°.
+            let deg = by.atan2(bx).to_degrees().abs();
+            assert!(
+                (deg - 120.0).abs() < 1e-4,
+                "start {start_b:?}: interior angle={deg}"
+            );
+        }
+    }
+
+    fn solve_angle_case(target_deg: f64, initial_end: (f64, f64)) -> (bool, f64, f64) {
+        use crate::sketch::Sketch2D;
+
+        let mut sketch = Sketch2D::new();
+        let a0 = sketch.add_point(0.0, 0.0);
+        let a1 = sketch.add_point(10.0, 0.0);
+        let b0 = sketch.add_point(0.0, 0.0);
+        let b1 = sketch.add_point(initial_end.0, initial_end.1);
+        let line_a = sketch.add_line(a0, a1);
+        let line_b = sketch.add_line(b0, b1);
+
+        sketch.constrain_fixed(EntityRef::Point(a0), 0.0, 0.0);
+        sketch.constrain_fixed(EntityRef::Point(a1), 10.0, 0.0);
+        sketch.constrain_fixed(EntityRef::Point(b0), 0.0, 0.0);
+        sketch.constrain_length(line_b, 10.0);
+        sketch.constrain_angle(line_a, line_b, target_deg);
+
+        let result = sketch.solve_default();
+        let (bx, by) = sketch.get_point(b1).unwrap();
+        let len = (bx * bx + by * by).sqrt();
+        let cos_actual = if len < 1e-15 { 0.0 } else { bx / len };
+        (result.converged, cos_actual, len)
+    }
+
+    #[test]
+    fn angle_solver_resolves_supplementary_to_acute() {
+        let theta = 140.0_f64.to_radians();
+        let (converged, cos_actual, len) =
+            solve_angle_case(40.0, (10.0 * theta.cos(), 10.0 * theta.sin()));
+        assert!(converged, "Angle 40° should converge");
+        assert!((len - 10.0).abs() < 1e-5);
+        assert!(
+            (cos_actual - 40.0_f64.to_radians().cos()).abs() < 1e-8,
+            "cos_actual={cos_actual}"
+        );
+    }
+
+    #[test]
+    fn angle_solver_handles_zero_and_straight() {
+        let (converged_zero, cos_zero, len_zero) = solve_angle_case(0.0, (10.0, 2.0));
+        assert!(converged_zero, "Angle 0° should converge");
+        assert!((len_zero - 10.0).abs() < 1e-5);
+        assert!((cos_zero - 1.0).abs() < 1e-8, "cos_zero={cos_zero}");
+
+        let (converged_straight, cos_straight, len_straight) =
+            solve_angle_case(180.0, (0.0, 10.0));
+        assert!(converged_straight, "Angle 180° should converge");
+        assert!((len_straight - 10.0).abs() < 1e-5);
+        assert!((cos_straight + 1.0).abs() < 1e-8, "cos_straight={cos_straight}");
+    }
+
+    #[test]
+    fn symbolic_vs_fd_tangent() {
+        let mut entities = SlotMap::with_key();
+        let p1 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 0,
+            param_y: 1,
+        }));
+        let p2 = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 2,
+            param_y: 3,
+        }));
+        let line = entities.insert(SketchEntity::Line(SketchLine { start: p1, end: p2 }));
+        let center = entities.insert(SketchEntity::Point(SketchPoint {
+            param_x: 4,
+            param_y: 5,
+        }));
+        let circle = entities.insert(SketchEntity::Circle(crate::entity::SketchCircle {
+            center,
+            param_radius: 6,
+        }));
+
+        // Near-tangent line not exactly tangent (residual ≈ 0.864).
+        let params = vec![-10.0, 10.0, 1.0, 11.0, 0.0, 0.0, 10.0];
+        let constraints = vec![Constraint::Tangent {
+            line,
+            curve: circle,
+            at_point: EntityRef::Point(p1),
+        }];
+
+        let j_fd = compute_jacobian(&constraints, &params, &entities);
+        let j_sym = compute_jacobian_symbolic(&constraints, &params, &entities);
+
+        assert_jacobians_match(&j_fd, &j_sym, 1e-5);
+    }
+
+    #[test]
+    fn tangent_solver_resolves_line_through_center() {
+        use crate::sketch::Sketch2D;
+
+        // Horizontal line through the circle center: (-15, 0) -> (10, 0),
+        // circle center (0, 0) radius 10. This is the collinear degenerate
+        // start where the old dot-product residual was stationary.
+        let mut sketch = Sketch2D::new();
+        let start = sketch.add_point(-15.0, 0.0);
+        let end = sketch.add_point(10.0, 0.0);
+        let line = sketch.add_line(start, end);
+        let (circle, center) = sketch.add_circle_by_coords(0.0, 0.0, 10.0);
+
+        sketch.constrain_fixed(EntityRef::Point(start), -15.0, 0.0);
+        sketch.constrain_fixed(EntityRef::Point(center), 0.0, 0.0);
+        sketch.constrain_radius(circle, 10.0);
+        sketch.add_constraint(Constraint::PointOnCircle {
+            point: EntityRef::LineEnd(line),
+            circle,
+        });
+        sketch.add_constraint(Constraint::Tangent {
+            line,
+            curve: circle,
+            at_point: EntityRef::LineEnd(line),
+        });
+
+        let result = sketch.solve_default();
+        assert!(
+            result.converged,
+            "Tangent from line through center should converge, status={:?}",
+            result.status
+        );
+
+        let ((sx, sy), (ex, ey)) = sketch.get_line_endpoints(line).unwrap();
+        let (cx, cy) = sketch.get_point(center).unwrap();
+        let r = sketch.get_radius(circle).unwrap();
+        let len = ((ex - sx).powi(2) + (ey - sy).powi(2)).sqrt();
+        assert!(len > 1e-6, "line should not collapse, len={len}");
+        let dist = ((cx - sx) * (ey - sy) - (cy - sy) * (ex - sx)).abs() / len;
+        assert!((dist - r).abs() < 1e-5, "center-line dist={dist}, r={r}");
+        let end_dist = ((ex - cx).powi(2) + (ey - cy).powi(2)).sqrt();
+        assert!(
+            (end_dist - r).abs() < 1e-5,
+            "end should stay on circle, dist={end_dist}, r={r}"
+        );
+    }
+
+    #[test]
     fn symbolic_vs_fd_fixed() {
         let mut entities = SlotMap::with_key();
         let p1 = entities.insert(SketchEntity::Point(SketchPoint {
@@ -837,7 +1157,7 @@ mod tests {
             distance: 5.0,
         }];
 
-        let system = CompiledSystem::build(&constraints, &entities, params.len());
+        let system = CompiledSystem::build(&constraints, &entities, &params);
         let residuals = system.eval_residuals(&params);
 
         // distance = sqrt(9 + 16) = 5, error = 5 - 5 = 0
@@ -859,18 +1179,24 @@ mod tests {
         let line = entities.insert(SketchEntity::Line(SketchLine { start: p1, end: p2 }));
 
         let constraints = vec![Constraint::Horizontal { line }];
-        let system = CompiledSystem::build(&constraints, &entities, 4);
+        let system = CompiledSystem::build(&constraints, &entities, &[0.0; 4]);
 
         // Evaluate at different parameter values — same compiled system
         let j1 = system.eval_jacobian(&[0.0, 0.0, 10.0, 5.0]);
         let j2 = system.eval_jacobian(&[1.0, 2.0, 8.0, 3.0]);
 
-        // Horizontal: error = ey - sy, so d/d(sy) = -1, d/d(ey) = 1, others = 0
-        // This is constant regardless of parameter values
-        assert!((j1[(0, 1)] - (-1.0)).abs() < 1e-10);
-        assert!((j1[(0, 3)] - 1.0).abs() < 1e-10);
-        assert!((j2[(0, 1)] - (-1.0)).abs() < 1e-10);
-        assert!((j2[(0, 3)] - 1.0).abs() < 1e-10);
+        // Horizontal: residual = atan2(dy, dx), derivative [dy/L^2, -dx/L^2,
+        // -dy/L^2, dx/L^2] for [sx, sy, ex, ey].
+        // j1 at (0,0,10,5): L^2 = 125
+        assert!((j1[(0, 0)] - 0.04).abs() < 1e-10);
+        assert!((j1[(0, 1)] - (-0.08)).abs() < 1e-10);
+        assert!((j1[(0, 2)] - (-0.04)).abs() < 1e-10);
+        assert!((j1[(0, 3)] - 0.08).abs() < 1e-10);
+        // j2 at (1,2,8,3): dx = 7, dy = 1, L^2 = 50
+        assert!((j2[(0, 0)] - 0.02).abs() < 1e-10);
+        assert!((j2[(0, 1)] - (-0.14)).abs() < 1e-10);
+        assert!((j2[(0, 2)] - (-0.02)).abs() < 1e-10);
+        assert!((j2[(0, 3)] - 0.14).abs() < 1e-10);
     }
 
     // =========================================================================
@@ -878,9 +1204,8 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn sparsity_horizontal_only_touches_y_coords() {
-        // Horizontal constraint: error = ey - sy
-        // Only depends on params 1 (sy) and 3 (ey), not 0 (sx) or 2 (ex).
+    fn sparsity_horizontal_touches_all_params() {
+        // Horizontal residual = atan2(dy, dx) depends on both endpoint x/y.
         let mut entities = SlotMap::with_key();
         let p1 = entities.insert(SketchEntity::Point(SketchPoint {
             param_x: 0,
@@ -893,16 +1218,17 @@ mod tests {
         let line = entities.insert(SketchEntity::Line(SketchLine { start: p1, end: p2 }));
 
         let constraints = vec![Constraint::Horizontal { line }];
-        let system = CompiledSystem::build(&constraints, &entities, 4);
+        let system = CompiledSystem::build(&constraints, &entities, &[0.0; 4]);
 
-        // Dense would be 1*4 = 4, sparse should be 2 (only params 1 and 3)
+        // Dense is 1*4 = 4, and all four params are structurally non-zero.
         assert_eq!(system.dense_size, 4);
-        assert_eq!(system.num_nonzero, 2);
+        assert_eq!(system.num_nonzero, 4);
 
         // Verify the non-zero entries are at the correct positions
         let cols: Vec<usize> = system.sparse_entries.iter().map(|e| e.col).collect();
-        assert!(cols.contains(&1), "Should depend on param 1 (sy)");
-        assert!(cols.contains(&3), "Should depend on param 3 (ey)");
+        for col in 0..4 {
+            assert!(cols.contains(&col), "Should depend on param {col}");
+        }
     }
 
     #[test]
@@ -939,12 +1265,12 @@ mod tests {
             },
         ];
 
-        let system = CompiledSystem::build(&constraints, &entities, 6);
+        let system = CompiledSystem::build(&constraints, &entities, &[0.0; 6]);
 
         // Dense: 4 residuals * 6 params = 24
-        // Sparse: horizontal=2 + distance=4 + fixed(2 residuals, each touches 1)=2 = 8
+        // Sparse: horizontal=4 + distance=4 + fixed(2 residuals, each touches 1)=2 = 10
         assert_eq!(system.dense_size, 24);
-        assert_eq!(system.num_nonzero, 8);
+        assert_eq!(system.num_nonzero, 10);
         assert!(system.sparsity_ratio() < 0.5);
     }
 
@@ -981,7 +1307,7 @@ mod tests {
             },
         ];
 
-        let system = CompiledSystem::build(&constraints, &entities, params.len());
+        let system = CompiledSystem::build(&constraints, &entities, &params);
 
         // Dense path: J'J and J'r via full matrix
         let j = system.eval_jacobian(&params);
@@ -1053,21 +1379,22 @@ mod tests {
         }
 
         let num_params = param_idx; // 50
-        let system = CompiledSystem::build(&constraints, &entities, num_params);
+        let init_params = vec![0.0; num_params];
+        let system = CompiledSystem::build(&constraints, &entities, &init_params);
 
         // Fixed: 2 residuals, each touches 1 param = 2 nonzero
-        // 20 horizontal constraints: each touches 2 params = 40 nonzero
-        // Total nonzero: 42
+        // 20 horizontal constraints (angle residual): each touches 4 params = 80 nonzero
+        // Total nonzero: 82
         // Dense: (2 + 20) * 50 = 1100
-        let expected_nonzero = 42;
+        let expected_nonzero = 82;
         assert_eq!(system.num_nonzero, expected_nonzero);
         assert_eq!(system.dense_size, 22 * 50);
 
         let ratio = system.sparsity_ratio();
-        // 42 / 1100 = ~3.8% — very sparse!
+        // 82 / 1100 = ~7.5% — still sparse.
         assert!(
-            ratio < 0.05,
-            "Expected sparsity ratio < 5%, got {:.1}%",
+            ratio < 0.1,
+            "Expected sparsity ratio < 10%, got {:.1}%",
             ratio * 100.0
         );
     }
@@ -1163,7 +1490,7 @@ mod tests {
         let system = CompiledSystem::build(
             &sketch.constraints,
             &sketch.entities,
-            sketch.parameters.len(),
+            &sketch.parameters,
         );
         let dense = system.dense_size;
         assert!(

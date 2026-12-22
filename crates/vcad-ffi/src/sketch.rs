@@ -356,6 +356,8 @@ fn build_constraint(s: &VcadSketch, c: &VcadSketchConstraint) -> Result<Constrai
             line_a: ent(c.e0, "angle")?,
             line_b: ent(c.e1, "angle")?,
             angle_rad: c.value.to_radians(),
+            vertex_a: None,
+            vertex_b: None,
         },
         EQUAL_LENGTH => Constraint::EqualLength {
             line_a: ent(c.e0, "equal length")?,
