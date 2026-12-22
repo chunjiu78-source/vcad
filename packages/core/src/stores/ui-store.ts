@@ -303,7 +303,7 @@ export const useUiStore = create<UiState>((set) => ({
   toolMode: "select",
   transformMode: "translate",
   featureTreeOpen: true,
-  theme: "system",
+  theme: "dark",
   isDraggingGizmo: false,
   isGizmoHovered: false,
   isOrbiting: false,
