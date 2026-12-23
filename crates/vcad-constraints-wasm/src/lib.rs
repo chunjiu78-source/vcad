@@ -610,6 +610,18 @@ fn line_length_driven(
     false
 }
 
+fn arc_invariant_supplied(wire_constraints: &[WireConstraint], arc_index: usize) -> bool {
+    wire_constraints.iter().any(|c| {
+        matches!(
+            *c,
+            WireConstraint::PointOnCircle {
+                point: WireEntityRef::ArcEnd { index },
+                circle,
+            } if index == arc_index && circle == arc_index
+        )
+    })
+}
+
 fn solve_wire_with_pins(
     wire_segments: &[WireSegment],
     wire_constraints: &[WireConstraint],
@@ -621,15 +633,46 @@ fn solve_wire_with_pins(
 
     for (index, segment) in wire_segments.iter().enumerate() {
         if radius_pins.get(index).copied().unwrap_or(false) {
-            if let (WireSegment::Circle { radius, .. }, Some(SegmentIds::Circle { circle, .. })) =
-                (*segment, ids.get(index))
-            {
-                sketch.add_constraint(Constraint::Radius {
-                    circle: *circle,
-                    radius,
-                });
-                internal_pins += 1;
+            match (*segment, ids.get(index)) {
+                (WireSegment::Circle { radius, .. }, Some(SegmentIds::Circle { circle, .. })) => {
+                    sketch.add_constraint(Constraint::Radius {
+                        circle: *circle,
+                        radius,
+                    });
+                    internal_pins += 1;
+                }
+                (WireSegment::Arc { start, center, .. }, Some(SegmentIds::Arc { arc, .. })) => {
+                    let radius =
+                        ((start.x - center.x).powi(2) + (start.y - center.y).powi(2)).sqrt();
+                    if radius > 1e-15 {
+                        sketch.add_constraint(Constraint::Radius {
+                            circle: *arc,
+                            radius,
+                        });
+                        internal_pins += 1;
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+
+    // Every arc must keep |end - center| == |start - center|. The TS compiler
+    // passes this as an internal PointOnCircle, but direct WASM callers may
+    // omit it; add the invariant here when it is missing.
+    for (index, segment) in wire_segments.iter().enumerate() {
+        if !matches!(segment, WireSegment::Arc { .. }) {
+            continue;
+        }
+        if arc_invariant_supplied(wire_constraints, index) {
+            continue;
+        }
+        if let Some(SegmentIds::Arc { arc, end, .. }) = ids.get(index) {
+            sketch.add_constraint(Constraint::PointOnCircle {
+                point: EntityRef::Point(*end),
+                circle: *arc,
+            });
+            internal_pins += 1;
         }
     }
 
@@ -702,7 +745,11 @@ fn solve_wire(
         .iter()
         .enumerate()
         .map(|(index, segment)| {
-            !radius_driven[index] && matches!(segment, WireSegment::Circle { .. })
+            !radius_driven[index]
+                && matches!(
+                    segment,
+                    WireSegment::Circle { .. } | WireSegment::Arc { .. }
+                )
         })
         .collect();
 
@@ -915,5 +962,208 @@ mod tests {
 
         assert!((radius - 10.0).abs() < 1e-5);
         assert!(dot < 1e-5, "tangent dot: {dot}");
+    }
+
+    fn parse_segments(json: &str) -> Vec<WireSegment> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn parse_constraints(json: &str) -> Vec<WireConstraint> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn arc_radii(segment: &WireOutputSegment) -> (f64, f64) {
+        match segment {
+            WireOutputSegment::Arc {
+                start,
+                end,
+                center,
+                ..
+            } => (
+                ((start.x - center.x).powi(2) + (start.y - center.y).powi(2)).sqrt(),
+                ((end.x - center.x).powi(2) + (end.y - center.y).powi(2)).sqrt(),
+            ),
+            _ => panic!("expected arc output"),
+        }
+    }
+
+    #[test]
+    fn arc_radius_pin_keeps_radius_when_point_moves_onto_circle() {
+        let segments = parse_segments(
+            r#"[
+                {"type":"Arc","start":{"x":5,"y":0},"end":{"x":0,"y":5},"center":{"x":0,"y":0},"ccw":true},
+                {"type":"Line","start":{"x":10,"y":0},"end":{"x":0,"y":3}}
+            ]"#,
+        );
+        let constraints = parse_constraints(
+            r#"[
+                {"type":"Fixed","point":{"type":"LineStart","index":1},"x":10,"y":0},
+                {"type":"Fixed","point":{"type":"Center","index":0},"x":0,"y":0},
+                {"type":"PointOnCircle","point":{"type":"LineEnd","index":1},"circle":0}
+            ]"#,
+        );
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let (start_radius, end_radius) = arc_radii(&output.segments[0]);
+        assert!((start_radius - 5.0).abs() < 1e-5, "start radius: {start_radius}");
+        assert!((end_radius - 5.0).abs() < 1e-5, "end radius: {end_radius}");
+        let end = match &output.segments[1] {
+            WireOutputSegment::Line { end, .. } => *end,
+            _ => panic!("expected line output"),
+        };
+        let dist = (end.x * end.x + end.y * end.y).sqrt();
+        assert!((dist - 5.0).abs() < 1e-5, "point distance: {dist}");
+    }
+
+    #[test]
+    fn arc_invariant_fallback_pulls_end_onto_circle() {
+        let segments = parse_segments(
+            r#"[{"type":"Arc","start":{"x":5,"y":0},"end":{"x":0,"y":4},"center":{"x":0,"y":0},"ccw":true}]"#,
+        );
+        let constraints = parse_constraints(r#"[{"type":"Radius","circle":0,"radius":5}]"#);
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let (start_radius, end_radius) = arc_radii(&output.segments[0]);
+        assert!((start_radius - 5.0).abs() < 1e-5, "start radius: {start_radius}");
+        assert!((end_radius - 5.0).abs() < 1e-5, "end radius: {end_radius}");
+    }
+
+    #[test]
+    fn arc_radius_constraint_drives_arc() {
+        let segments = parse_segments(
+            r#"[{"type":"Arc","start":{"x":5,"y":0},"end":{"x":0,"y":5},"center":{"x":0,"y":0},"ccw":true}]"#,
+        );
+        let constraints = parse_constraints(r#"[{"type":"Radius","circle":0,"radius":8}]"#);
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let (start_radius, end_radius) = arc_radii(&output.segments[0]);
+        assert!((start_radius - 8.0).abs() < 1e-5, "start radius: {start_radius}");
+        assert!((end_radius - 8.0).abs() < 1e-5, "end radius: {end_radius}");
+    }
+
+    #[test]
+    fn equal_radius_between_circle_and_arc() {
+        let segments = parse_segments(
+            r#"[
+                {"type":"Circle","center":{"x":20,"y":0},"radius":4},
+                {"type":"Arc","start":{"x":5,"y":0},"end":{"x":0,"y":5},"center":{"x":0,"y":0},"ccw":true}
+            ]"#,
+        );
+        let constraints = parse_constraints(r#"[{"type":"EqualRadius","circleA":0,"circleB":1}]"#);
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let circle_radius = match &output.segments[0] {
+            WireOutputSegment::Circle { radius, .. } => *radius,
+            _ => panic!("expected circle output"),
+        };
+        let (arc_start, arc_end) = arc_radii(&output.segments[1]);
+        assert!((arc_start - arc_end).abs() < 1e-5, "arc radii: {arc_start} / {arc_end}");
+        assert!(
+            (circle_radius - arc_start).abs() < 1e-5,
+            "circle radius {circle_radius} vs arc radius {arc_start}"
+        );
+    }
+
+    #[test]
+    fn concentric_between_circle_and_arc_keeps_radii() {
+        let segments = parse_segments(
+            r#"[
+                {"type":"Arc","start":{"x":5,"y":0},"end":{"x":0,"y":5},"center":{"x":0,"y":0},"ccw":true},
+                {"type":"Circle","center":{"x":10,"y":0},"radius":4}
+            ]"#,
+        );
+        let constraints = parse_constraints(r#"[{"type":"Concentric","circleA":0,"circleB":1}]"#);
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let (arc_center, arc_start_radius, arc_end_radius) = match &output.segments[0] {
+            WireOutputSegment::Arc { center, .. } => {
+                let (start, end) = arc_radii(&output.segments[0]);
+                (*center, start, end)
+            }
+            _ => panic!("expected arc output"),
+        };
+        let (circle_center, circle_radius) = match &output.segments[1] {
+            WireOutputSegment::Circle { center, radius } => (*center, *radius),
+            _ => panic!("expected circle output"),
+        };
+        let center_dist =
+            ((arc_center.x - circle_center.x).powi(2) + (arc_center.y - circle_center.y).powi(2))
+                .sqrt();
+        assert!(center_dist < 1e-5, "center distance: {center_dist}");
+        assert!((arc_start_radius - 5.0).abs() < 1e-5, "arc start radius: {arc_start_radius}");
+        assert!((arc_end_radius - 5.0).abs() < 1e-5, "arc end radius: {arc_end_radius}");
+        assert!((circle_radius - 4.0).abs() < 1e-5, "circle radius: {circle_radius}");
+    }
+
+    #[test]
+    fn line_arc_tangent_solves_with_contact_constraint() {
+        let segments = parse_segments(
+            r#"[
+                {"type":"Line","start":{"x":-10,"y":10},"end":{"x":1,"y":11}},
+                {"type":"Arc","start":{"x":10,"y":0},"end":{"x":0,"y":10},"center":{"x":0,"y":0},"ccw":true}
+            ]"#,
+        );
+        let constraints = parse_constraints(
+            r#"[
+                {"type":"Fixed","point":{"type":"LineStart","index":0},"x":-10,"y":10},
+                {"type":"Fixed","point":{"type":"Center","index":1},"x":0,"y":0},
+                {"type":"PointOnCircle","point":{"type":"LineEnd","index":0},"circle":1},
+                {"type":"Tangent","line":0,"curve":1,"atPoint":{"type":"LineEnd","index":0}}
+            ]"#,
+        );
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let (start_radius, end_radius) = arc_radii(&output.segments[1]);
+        assert!((start_radius - 10.0).abs() < 1e-5, "arc start radius: {start_radius}");
+        assert!((end_radius - 10.0).abs() < 1e-5, "arc end radius: {end_radius}");
+        let (line_start, line_end) = match &output.segments[0] {
+            WireOutputSegment::Line { start, end } => (*start, *end),
+            _ => panic!("expected line output"),
+        };
+        let center = match &output.segments[1] {
+            WireOutputSegment::Arc { center, .. } => *center,
+            _ => panic!("expected arc output"),
+        };
+        let radius =
+            ((line_end.x - center.x).powi(2) + (line_end.y - center.y).powi(2)).sqrt();
+        let line_x = line_end.x - line_start.x;
+        let line_y = line_end.y - line_start.y;
+        let radius_x = line_end.x - center.x;
+        let radius_y = line_end.y - center.y;
+        let dot = (line_x * radius_x + line_y * radius_y).abs()
+            / ((line_x * line_x + line_y * line_y).sqrt() * radius);
+        assert!((radius - 10.0).abs() < 1e-5, "tangent radius: {radius}");
+        assert!(dot < 1e-5, "tangent dot: {dot}");
+    }
+
+    #[test]
+    fn line_through_center_arc_keeps_radius() {
+        let segments = parse_segments(
+            r#"[
+                {"type":"Line","start":{"x":-10,"y":5},"end":{"x":10,"y":5}},
+                {"type":"Arc","start":{"x":5,"y":0},"end":{"x":0,"y":5},"center":{"x":0,"y":0},"ccw":true}
+            ]"#,
+        );
+        let constraints =
+            parse_constraints(r#"[{"type":"LineThroughCenter","line":0,"circle":1}]"#);
+        let output = solve_wire(&segments, &constraints).unwrap();
+        assert!(output.converged, "residual: {}", output.residual_norm);
+        let (start_radius, end_radius) = arc_radii(&output.segments[1]);
+        assert!((start_radius - 5.0).abs() < 1e-5, "arc start radius: {start_radius}");
+        assert!((end_radius - 5.0).abs() < 1e-5, "arc end radius: {end_radius}");
+        let (line_start, line_end) = match &output.segments[0] {
+            WireOutputSegment::Line { start, end } => (*start, *end),
+            _ => panic!("expected line output"),
+        };
+        let center = match &output.segments[1] {
+            WireOutputSegment::Arc { center, .. } => *center,
+            _ => panic!("expected arc output"),
+        };
+        let dx = line_end.x - line_start.x;
+        let dy = line_end.y - line_start.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        let dist =
+            ((center.x - line_start.x) * dy - (center.y - line_start.y) * dx) / len;
+        assert!(dist.abs() < 1e-5, "center distance: {dist}");
     }
 }
