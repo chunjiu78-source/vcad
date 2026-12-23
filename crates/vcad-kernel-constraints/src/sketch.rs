@@ -28,6 +28,28 @@ pub struct Sketch2D {
     pub parameters: Vec<f64>,
 }
 
+/// Whether a `PointOnCircle` constraint already keeps `arc_end_point` on `arc_id`.
+///
+/// Accepts both `ArcEnd(arc)` and `Point(end_point)` references because callers
+/// (including the WASM adapter) may express the same endpoint either way.
+fn arc_radius_invariant_supplied(
+    constraints: &[Constraint],
+    arc_id: EntityId,
+    arc_end_point: EntityId,
+) -> bool {
+    constraints.iter().any(|constraint| match constraint {
+        Constraint::PointOnCircle { point, circle } => {
+            *circle == arc_id
+                && match *point {
+                    EntityRef::ArcEnd(id) => id == arc_id,
+                    EntityRef::Point(id) => id == arc_end_point,
+                    _ => false,
+                }
+        }
+        _ => false,
+    })
+}
+
 impl Default for Sketch2D {
     fn default() -> Self {
         Self::new()
@@ -248,14 +270,24 @@ impl Sketch2D {
     /// Solve the constraint system.
     ///
     /// This adjusts the parameters to satisfy all constraints using
-    /// Levenberg-Marquardt optimization.
+    /// Levenberg-Marquardt optimization. Every arc always carries the radius
+    /// invariant `|end - center| = |start - center|`: if the caller did not
+    /// supply an equivalent `PointOnCircle` constraint, it is added for this
+    /// solve without mutating `self.constraints` (so degrees of freedom and
+    /// subsequent queries keep reporting the user-authored constraints only).
     pub fn solve(&mut self, config: &SolverConfig) -> SolveResult {
-        solve(
-            &self.constraints,
-            &mut self.parameters,
-            &self.entities,
-            config,
-        )
+        let mut constraints = self.constraints.clone();
+        for (id, entity) in &self.entities {
+            if let SketchEntity::Arc(arc) = entity {
+                if !arc_radius_invariant_supplied(&self.constraints, id, arc.end) {
+                    constraints.push(Constraint::PointOnCircle {
+                        point: EntityRef::ArcEnd(id),
+                        circle: id,
+                    });
+                }
+            }
+        }
+        solve(&constraints, &mut self.parameters, &self.entities, config)
     }
 
     /// Solve with default configuration.
@@ -475,5 +507,55 @@ mod tests {
         assert!((p.x - 10.0).abs() < 1e-12);
         assert!((p.y - 5.0).abs() < 1e-12);
         assert!((p.z - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_solve_adds_arc_radius_invariant() {
+        let mut sketch = Sketch2D::new();
+        let start = sketch.add_point(10.0, 0.0);
+        let end = sketch.add_point(5.0, 0.0); // Not on the arc circle yet
+        let center = sketch.add_point(0.0, 0.0);
+        let _arc = sketch.add_arc(start, end, center, true);
+
+        sketch.constrain_fixed(EntityRef::Point(start), 10.0, 0.0);
+        sketch.constrain_fixed(EntityRef::Point(center), 0.0, 0.0);
+
+        let result = sketch.solve_default();
+        assert!(result.converged, "arc radius invariant should be solvable");
+
+        let (sx, sy) = sketch.get_point(start).unwrap();
+        let (ex, ey) = sketch.get_point(end).unwrap();
+        let (cx, cy) = sketch.get_point(center).unwrap();
+        let r_start = ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt();
+        let r_end = ((ex - cx).powi(2) + (ey - cy).powi(2)).sqrt();
+        assert!((r_start - 10.0).abs() < 1e-6);
+        assert!(
+            (r_end - r_start).abs() < 1e-6,
+            "arc end must land on the arc circle: r_end={r_end}, r_start={r_start}"
+        );
+        assert_eq!(sketch.constraints.len(), 2, "invariant is not stored on the sketch");
+    }
+
+    #[test]
+    fn test_solve_accepts_caller_supplied_arc_radius_invariant() {
+        let mut sketch = Sketch2D::new();
+        let start = sketch.add_point(10.0, 0.0);
+        let end = sketch.add_point(0.0, 5.0); // Off-circle end point
+        let center = sketch.add_point(0.0, 0.0);
+        let arc = sketch.add_arc(start, end, center, true);
+        sketch.constrain_fixed(EntityRef::Point(center), 0.0, 0.0);
+        sketch.constrain_fixed(EntityRef::Point(start), 10.0, 0.0);
+        // Same equation a caller (TS compiler / WASM adapter) supplies explicitly
+        sketch.add_constraint(Constraint::PointOnCircle {
+            point: EntityRef::Point(end),
+            circle: arc,
+        });
+
+        let result = sketch.solve_default();
+        assert!(result.converged);
+        let (ex, ey) = sketch.get_point(end).unwrap();
+        let r_end = (ex * ex + ey * ey).sqrt();
+        assert!((r_end - 10.0).abs() < 1e-5, "r_end={r_end}");
+        assert_eq!(sketch.constraints.len(), 3, "caller constraint is not duplicated");
     }
 }
